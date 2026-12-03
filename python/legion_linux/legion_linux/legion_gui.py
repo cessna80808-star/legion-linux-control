@@ -4,9 +4,11 @@
 import sys
 import os
 import os.path
+import errno
 import glob
 import traceback
 import logging
+import logging.handlers
 import time
 from math import isfinite
 from typing import List, Optional
@@ -185,13 +187,18 @@ def apply_theme(app, dark: bool):
         return
     THEME_IS_DARK = dark
     style_name, light_palette = THEME_ORIGINALS
+    # Replacing the style needs every native window recreated, and with the
+    # window on screen that arrives as a close event: switching dark mode used
+    # to shut the app down. The style is therefore picked once at start-up
+    # (Fusion, which follows the palette) and only the palette and stylesheet
+    # change afterwards.
+    style_can_change = not any(widget.isVisible() for widget in app.topLevelWidgets())
     if dark:
-        # The desktop style (Breeze on KDE) draws from its own colours, so use
-        # Fusion, which follows the palette.
-        app.setStyle("Fusion")
+        if style_can_change:
+            app.setStyle("Fusion")
         app.setPalette(dark_palette())
     else:
-        if style_name:
+        if style_can_change and style_name:
             app.setStyle(style_name)
         app.setPalette(light_palette)
     app.setStyleSheet(DARK_STYLESHEET if dark else APP_STYLESHEET)
@@ -258,6 +265,22 @@ log.addHandler(qt_handler)
 log.setLevel("INFO")
 
 
+def setup_file_logging():
+    """Keep a log beside the settings: a crash otherwise leaves no trace."""
+    try:
+        directory = legion_linux.legion.default_config_dir()
+        os.makedirs(directory, exist_ok=True)
+        handler = logging.handlers.RotatingFileHandler(
+            os.path.join(directory, "legion_gui.log"), maxBytes=200_000, backupCount=1
+        )
+    except OSError as error:
+        log.warning("Could not open the log file: %s", error)
+        return
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+    logging.getLogger().addHandler(handler)
+    logging.getLogger().setLevel("INFO")
+
+
 class MonitorWorker(QRunnable):
     def __init__(self, model: LegionModelFacade):
         super().__init__()
@@ -314,8 +337,28 @@ def log_error(ex: Exception):
     print(traceback.format_exc())
 
 
+BIOS_FANCURVE_HINT = (
+    "This laptop's BIOS rejects fan curve writes, so only the power modes change the fans."
+)
+
+BIOS_FANCURVE_MESSAGE = (
+    "Nothing was written: this BIOS rejects fan curve writes inside the firmware's fan "
+    "method (the driver reports 'operation not supported').\n\n"
+    "Use the power modes (Quiet / Balanced / Performance) or 'Maximum fan speed' instead; "
+    "saved profiles can still be edited and loaded into the table."
+)
+
+
+def fancurve_write_unsupported(error) -> bool:
+    """True when the driver reports that this BIOS has no fan curve write path."""
+    return isinstance(error, OSError) and error.errno == errno.EOPNOTSUPP
+
+
 def report_fancurve_write_error(error, parent=None):
     """Report a failed curve operation without letting an exception escape a Qt callback."""
+    if fancurve_write_unsupported(error):
+        QMessageBox.warning(parent, "Fan Curve Not Supported By This BIOS", BIOS_FANCURVE_MESSAGE)
+        return
     QMessageBox.warning(parent, "Fan Curve Write Failed", f"Could not apply the fan curve: {error}")
 
 
@@ -590,6 +633,9 @@ class PresetTrayController:
             self.model.fancurve_write_preset_to_hw(name)
         except Exception as error:  # pylint: disable=broad-exception-caught
             log_error(error)
+            if fancurve_write_unsupported(error):
+                for action in self.actions:
+                    action.setDisabled(True)
             report_fancurve_write_error(error)
 
 
@@ -1167,7 +1213,16 @@ class LegionController:
         self.view_fancurve.load_button.setEnabled(exists)
 
     def on_dark_mode_toggled(self, enabled: bool):
-        apply_theme(QApplication.instance(), enabled)
+        # Replacing the Qt style from inside a widget's signal handler can tear
+        # the style out from under the widget being painted, so switch on the
+        # next event-loop turn and never let a theme error kill the window.
+        def apply():
+            try:
+                apply_theme(QApplication.instance(), enabled)
+            except Exception as error:  # pylint: disable=broad-exception-caught
+                log_error(error)
+
+        QtCore.QTimer.singleShot(0, apply)
 
     def update_automation(self):
         self.power_profiles_deamon_service_controller.update_view_from_feature()
@@ -1262,6 +1317,8 @@ class LegionController:
         try:
             self.model.write_fancurve_to_hw()
         except (OSError, RuntimeError, ValueError) as ex:
+            if fancurve_write_unsupported(ex):
+                self.view_fancurve.set_write_supported(False)
             report_fancurve_write_error(ex, self.main_window)
             return
         self._read_fancurve_from_hw()
@@ -1347,7 +1404,9 @@ class LegionController:
         """Store the app preferences. Hardware settings are applied when clicked."""
         try:
             self.model.save_settings()
-        except PermissionError as err:
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            # A write helper such as legion_cli can fail for reasons other than
+            # permissions; that must not escape into the Qt event loop.
             log_error(err)
             if self.main_window is not None:
                 self.main_window.set_status(f"Could not save the preferences: {err}", error=True)
@@ -1533,6 +1592,9 @@ class PresetComboBox(QComboBox):
 
 
 class FanCurveTab(QWidget):
+    # Cleared once the firmware refuses a write; this BIOS may have no write path.
+    writes_supported = True
+
     def __init__(self, controller: LegionController):
         super().__init__()
         self.controller = controller
@@ -1578,7 +1640,9 @@ class FanCurveTab(QWidget):
                 break
             self.entry_edits[i].set(entry)
         self.load_button.setDisabled(not enabled)
-        self.write_button.setDisabled(not enabled or point_count <= 0)
+        self.write_button.setDisabled(not enabled or point_count <= 0 or not self.writes_supported)
+        if not self.writes_supported:
+            self.write_button.setToolTip(BIOS_FANCURVE_HINT)
 
         self.minfancurve_check.setChecked(fancurve.enable_minifancurve)
         self._updating_preview = False
@@ -1618,6 +1682,13 @@ class FanCurveTab(QWidget):
 
     def create_fancurve_entry_view(self, layout, point_id):
         self.entry_edits.append(FanCurveEntryView(point_id, layout))
+
+    def set_write_supported(self, supported: bool):
+        """Grey out applying curves once the firmware has refused one."""
+        self.writes_supported = supported
+        if not supported:
+            self.write_button.setDisabled(True)
+            self.write_button.setToolTip(BIOS_FANCURVE_HINT)
 
     def set_presets(self, presets):
         self.preset_combobox.clear()
@@ -2503,7 +2574,10 @@ class MainWindow(QMainWindow):
         else:
             log.info("Accept close event and close.")
             # Closing the window is the normal way out, so it must save too.
-            self.controller.app_close_and_save()
+            try:
+                self.controller.app_close_and_save()
+            except Exception as error:  # pylint: disable=broad-exception-caught
+                log_error(error)
             event.accept()
 
     def close_after(self, milliseconds: int):
@@ -2667,11 +2741,16 @@ def apply_commandline_settings(app_model, argv):
 
 
 def main():
+    setup_file_logging()
+
     # Set the desktop file name
     # This make the window icon appear on wayland
     QGuiApplication.setDesktopFileName("legion_gui.desktop")
 
     app = QApplication(sys.argv)
+    # One style for both themes: Fusion honours the palette, so dark mode can be
+    # switched at runtime without recreating the window (see apply_theme).
+    app.setStyle("Fusion")
 
     use_legion_cli_to_write = "--use_legion_cli_to_write" in sys.argv
     expect_hwmon = bool(glob.glob(legion_linux.legion.FanCurveIO.hwmon_dir_pattern))
