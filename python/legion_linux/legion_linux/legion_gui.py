@@ -357,7 +357,10 @@ def fancurve_write_unsupported(error) -> bool:
 def report_fancurve_write_error(error, parent=None):
     """Report a failed curve operation without letting an exception escape a Qt callback."""
     if fancurve_write_unsupported(error):
-        QMessageBox.warning(parent, "Fan Curve Not Supported By This BIOS", BIOS_FANCURVE_MESSAGE)
+        # A BIOS without a write path is not something the user can fix by
+        # trying again, so say it once in the tab and the status bar instead of
+        # interrupting with a dialog every time a button is pressed.
+        log.error(BIOS_FANCURVE_MESSAGE)
         return
     QMessageBox.warning(parent, "Fan Curve Write Failed", f"Could not apply the fan curve: {error}")
 
@@ -1319,6 +1322,8 @@ class LegionController:
         except (OSError, RuntimeError, ValueError) as ex:
             if fancurve_write_unsupported(ex):
                 self.view_fancurve.set_write_supported(False)
+                if self.main_window is not None:
+                    self.main_window.set_status(BIOS_FANCURVE_HINT)
             report_fancurve_write_error(ex, self.main_window)
             return
         self._read_fancurve_from_hw()
@@ -1689,6 +1694,8 @@ class FanCurveTab(QWidget):
         if not supported:
             self.write_button.setDisabled(True)
             self.write_button.setToolTip(BIOS_FANCURVE_HINT)
+            self.bios_note.setText(BIOS_FANCURVE_HINT + " Curves can still be read and saved as profiles.")
+            self.bios_note.setVisible(True)
 
     def set_presets(self, presets):
         self.preset_combobox.clear()
@@ -1764,6 +1771,11 @@ class FanCurveTab(QWidget):
         self.note_label.setWordWrap(True)
         self.load_button.clicked.connect(self.controller.on_read_fan_curve_from_hw)
         self.write_button.clicked.connect(self.controller.on_write_fan_curve_to_hw)
+        # Shown only if the firmware refuses a write (see set_write_supported).
+        self.bios_note = QLabel(BIOS_FANCURVE_HINT)
+        self.bios_note.setProperty("role", "hint")
+        self.bios_note.setWordWrap(True)
+        self.bios_note.setVisible(False)
         action_bar = QHBoxLayout()
         action_bar.addWidget(self.load_button)
         action_bar.addWidget(self.write_button)
@@ -1771,6 +1783,7 @@ class FanCurveTab(QWidget):
         action_bar.addWidget(self.note_label, 2)
         table_layout = QVBoxLayout()
         table_layout.addLayout(action_bar)
+        table_layout.addWidget(self.bios_note)
         table_layout.addLayout(self.layout)
         self.fancurve_group.setLayout(table_layout)
 
