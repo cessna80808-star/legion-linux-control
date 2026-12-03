@@ -21,6 +21,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QVBoxLayout,
     QGridLayout,
+    QInputDialog,
     QLineEdit,
     QPushButton,
     QComboBox,
@@ -1280,9 +1281,46 @@ class LegionController:
 
     def on_save_to_preset(self):
         name = self.view_fancurve.preset_combobox.currentText()
+        if not name or not self._read_fancurve_from_view():
+            return
+        try:
+            self.model.save_fancurve_to_preset(name)
+        except OSError as error:
+            log_error(error)
+            QMessageBox.warning(self.main_window, "Could Not Save Preset", str(error))
+            return
+        if self.main_window is not None:
+            self.main_window.set_status(f"Fan curve saved to '{name}'.")
+
+    def on_save_new_preset(self):
+        """Store the table under a name of its own, not just the ten slots."""
+        name, accepted = QInputDialog.getText(
+            self.main_window, "Save Fan Curve Profile", "Profile name:"
+        )
+        if not accepted:
+            return
+        name = str(name).strip()
+        if not name or "/" in name or name == "settings":
+            QMessageBox.warning(
+                self.main_window,
+                "Invalid Name",
+                "Pick a name without slashes; 'settings' is reserved.",
+            )
+            return
         if not self._read_fancurve_from_view():
             return
-        self.model.save_fancurve_to_preset(name)
+        try:
+            self.model.save_fancurve_to_preset(name)
+        except OSError as error:
+            log_error(error)
+            QMessageBox.warning(self.main_window, "Could Not Save Profile", str(error))
+            return
+        self.view_fancurve.set_presets(self.model.fancurve_repo.get_names())
+        index = self.view_fancurve.preset_combobox.findText(name)
+        if index >= 0:
+            self.view_fancurve.preset_combobox.setCurrentIndex(index)
+        if self.main_window is not None:
+            self.main_window.set_status(f"Saved fan curve profile '{name}'.")
 
     def on_new_log_msg(self, msg):
         self.log_view.log_out.insertPlainText(msg + "\n")
@@ -1661,13 +1699,16 @@ class FanCurveTab(QWidget):
         self.button2_layout = QGridLayout()
         self.save_to_preset_button = QPushButton("Save to Preset")
         self.load_from_preset_button = QPushButton("Load from Preset")
+        self.save_new_preset_button = QPushButton("Save as new profile…")
         self.save_to_preset_button.clicked.connect(self.controller.on_save_to_preset)
         self.load_from_preset_button.clicked.connect(self.controller.on_load_from_preset)
+        self.save_new_preset_button.clicked.connect(self.controller.on_save_new_preset)
         self.preset_combobox = QComboBox(self)
         self.button2_group.setLayout(self.button2_layout)
         self.button2_layout.addWidget(self.preset_combobox, 0, 0, 1, 2)
         self.button2_layout.addWidget(self.save_to_preset_button, 1, 0)
         self.button2_layout.addWidget(self.load_from_preset_button, 1, 1)
+        self.button2_layout.addWidget(self.save_new_preset_button, 2, 0, 1, 2)
 
         in_action_row = QHBoxLayout()
         in_action_row.addWidget(self.controller_group, 1)
