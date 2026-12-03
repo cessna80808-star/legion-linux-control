@@ -1267,6 +1267,14 @@ class LegionController:
 
     def on_load_from_preset(self):
         name = self.view_fancurve.preset_combobox.currentText()
+        if not name:
+            QMessageBox.information(
+                self.main_window,
+                "No Fan Curve Profiles",
+                "No profiles have been saved yet.\n\n"
+                "Set up a curve in the table and click 'Save as new profile…'.",
+            )
+            return
         try:
             self.model.load_fancurve_from_preset(name)
         except FileNotFoundError:
@@ -1502,6 +1510,18 @@ class FanCurveEntryView:
         )
 
 
+class PresetComboBox(QComboBox):
+    """Profile list that re-reads its folder every time it is opened."""
+
+    def __init__(self, refresh, parent=None):
+        super().__init__(parent)
+        self.refresh = refresh
+
+    def showPopup(self):
+        self.refresh()
+        super().showPopup()
+
+
 class FanCurveTab(QWidget):
     def __init__(self, controller: LegionController):
         super().__init__()
@@ -1593,6 +1613,15 @@ class FanCurveTab(QWidget):
         self.preset_combobox.clear()
         for preset in presets:
             self.preset_combobox.addItem(preset)
+
+    def refresh_presets(self):
+        """Re-read the profile folder, keeping the current selection if it exists."""
+        combo = self.preset_combobox
+        selected = combo.currentText()
+        self.set_presets(self.controller.model.fancurve_repo.get_names())
+        index = combo.findText(selected)
+        if index >= 0:
+            combo.setCurrentIndex(index)
 
     def init_ui(self):
         # pylint: disable=too-many-statements
@@ -1703,7 +1732,7 @@ class FanCurveTab(QWidget):
         self.save_to_preset_button.clicked.connect(self.controller.on_save_to_preset)
         self.load_from_preset_button.clicked.connect(self.controller.on_load_from_preset)
         self.save_new_preset_button.clicked.connect(self.controller.on_save_new_preset)
-        self.preset_combobox = QComboBox(self)
+        self.preset_combobox = PresetComboBox(self.refresh_presets, self)
         self.button2_group.setLayout(self.button2_layout)
         self.button2_layout.addWidget(self.preset_combobox, 0, 0, 1, 2)
         self.button2_layout.addWidget(self.save_to_preset_button, 1, 0)

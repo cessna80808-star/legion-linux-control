@@ -1777,21 +1777,23 @@ class FanCurveRepository(Feature):
         return os.path.join(self.preset_dir, name + ".yaml")
 
     def get_names(self):
-        """The power-mode slots plus any profile saved under a custom name."""
-        names = list(self.fancurve_presets.keys())
+        """Every fan curve stored on disk, by name.
+
+        The legacy power-mode names in fancurve_presets stay available to the
+        CLI helpers, but they are not offered here: an empty slot is not a
+        profile, and listing one made the GUI look like it still had the
+        distro package's presets.
+        """
         try:
-            stored = sorted(
-                os.path.splitext(filename)[0]
-                for filename in os.listdir(self.preset_dir)
-                if filename.endswith(".yaml")
-            )
+            filenames = os.listdir(self.preset_dir)
         except OSError:
-            stored = []
-        for name in stored:
+            return []
+        return sorted(
+            os.path.splitext(filename)[0]
+            for filename in filenames
             # settings.yaml shares this directory but is not a fan curve.
-            if name != "settings" and name not in names:
-                names.append(name)
-        return names
+            if filename.endswith(".yaml") and filename != "settings.yaml"
+        )
 
     def does_exists_by_name(self, name):
         return os.path.exists(self._name_to_filename(name))
