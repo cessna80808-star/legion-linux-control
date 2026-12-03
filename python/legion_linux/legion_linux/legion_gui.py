@@ -1424,7 +1424,7 @@ class LegionController:
     def save_settings(self):
         """Store the app preferences. Hardware settings are applied when clicked."""
         try:
-            self.model.save_settings()
+            self.model.save_settings(skip=getattr(self, "transient_settings", None))
         except Exception as err:  # pylint: disable=broad-exception-caught
             # A write helper such as legion_cli can fail for reasons other than
             # permissions; that must not escape into the Qt event loop.
@@ -2869,8 +2869,14 @@ def get_icon_path(controller):
 
 
 def apply_commandline_settings(app_model, argv):
-    """Apply the GUI command line flags on top of the loaded settings."""
+    """Apply the GUI command line flags on top of the loaded settings.
+
+    Returns the names of the settings it touched: those are per-run overrides
+    and must not be written back to the settings file.
+    """
+    overridden = set()
     if "--automaticclose" in argv:
+        overridden.update({"automatic_close", "close_to_tray"})
         app_model.automatic_close.set(True)
         # the whole point of this flag is to terminate on its own, so a
         # saved "close to tray" setting must not be able to defeat it:
@@ -2878,9 +2884,12 @@ def apply_commandline_settings(app_model, argv):
         # would never exit, hanging the smoke test
         app_model.close_to_tray.set(False)
     if "--close_to_tray" in argv:
+        overridden.add("close_to_tray")
         app_model.close_to_tray.set(True)
     if "--open_closed_to_tray" in argv:
+        overridden.add("open_closed_to_tray")
         app_model.open_closed_to_tray.set(True)
+    return overridden
 
 
 def main():
@@ -2903,8 +2912,8 @@ def main():
     controller.model.load_settings()
     controller.enable_settings_autosave()
 
-    # Overwrite settings from commandline args
-    apply_commandline_settings(controller.model.app_model, sys.argv)
+    # Overwrite settings from commandline args; these stay out of the saved file
+    controller.transient_settings = apply_commandline_settings(controller.model.app_model, sys.argv)
 
     # Overwrite settings by rules
     if controller.model.is_root_user():

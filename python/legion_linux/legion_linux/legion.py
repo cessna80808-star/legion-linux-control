@@ -2432,9 +2432,17 @@ class LegionModelFacade:
             return
         self.settings_manager.apply_settings(settings)
 
-    def save_settings(self):
+    def save_settings(self, skip=None):
+        """Store the preferences, leaving out settings that only a command line set.
+
+        Flags such as --automaticclose must not come back as saved preferences: a
+        one-off smoke-test flag would otherwise make the GUI quit by itself on
+        every later start.
+        """
         log.info("Saving settings...")
         settings = self.settings_manager.get_settings()
+        for name in skip or ():
+            settings.setting_entries.pop(name, None)
         log.info("Settings:\n %s", settings.to_yaml())
         self.settings_manager.save_by_name("settings", settings)
         log.info("Saving settings done")
