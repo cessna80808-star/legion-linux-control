@@ -961,7 +961,12 @@ class LegionController:
             self.view_otheroptions.power_mode_combo, self.model.platform_profile
         )
         self.power_buttons_controller = PowerModeButtonsController(
-            self.view_overview.power_buttons, self.model.platform_profile
+            self.view_overview.power_buttons,
+            self.model.platform_profile,
+            on_change=self.sync_max_cooling,
+        )
+        self.max_cooling_controller = MaxCoolingController(
+            self.view_overview.max_cooling_button, self.model.platform_profile
         )
 
         # power limits
@@ -1064,6 +1069,12 @@ class LegionController:
         self.view_fancurve.set_presets(self.model.fancurve_repo.get_names())
         self.main_window.show_root_dialog = self.show_root_dialog
 
+    def sync_max_cooling(self):
+        """Keep the Max cooling button in step with the power mode."""
+        controller = getattr(self, "max_cooling_controller", None)
+        if controller is not None:
+            controller.update_view_from_feature()
+
     def init_tray(self):
         # tray/other
         self.batteryconservation_tray_controller = BoolFeatureTrayController(
@@ -1142,6 +1153,7 @@ class LegionController:
     def update_overview(self):
         """Refresh the overview page: power buttons, battery and refresh rate."""
         self.power_buttons_controller.update_view_from_feature()
+        self.sync_max_cooling()
         self.batteryconservation_controller.update_view_from_feature()
         self.rapid_charging_controller.update_view_from_feature()
         self.view_overview.refresh_rate_controller.update_view_from_feature()
@@ -1903,9 +1915,10 @@ class FanCurveTab(QWidget):
 class PowerModeButtonsController:
     """Eco/Balanced/Power buttons: the everyday power-mode switch."""
 
-    def __init__(self, buttons, feature: FileFeature):
+    def __init__(self, buttons, feature: FileFeature, on_change=None):
         self.buttons = buttons
         self.feature = feature
+        self.on_change = on_change
         for value, button in buttons.items():
             button.clicked.connect(lambda _checked=False, v=value: self.apply(v))
 
@@ -1929,6 +1942,71 @@ class PowerModeButtonsController:
         for value, button in self.buttons.items():
             button.setDisabled(not enabled)
             button.setChecked(value == current)
+        if self.on_change is not None:
+            self.on_change()
+
+
+MAX_COOLING_MODE = "max-power"
+MAX_COOLING_FALLBACK = "balanced"
+
+
+class MaxCoolingController:
+    """One click for the loudest fans, one click back to the mode you had."""
+
+    def __init__(self, button: QPushButton, feature: FileFeature):
+        self.button = button
+        self.feature = feature
+        self.previous = None
+        self.button.clicked.connect(self.on_click)
+        self.update_view_from_feature()
+
+    def is_available(self) -> bool:
+        """Whether the firmware offers the max-power mode at all."""
+        try:
+            return any(value.value == MAX_COOLING_MODE for value in self.feature.get_values())
+        except (OSError, ValueError, AttributeError) as error:
+            log.warning("Cannot list the power modes: %s", error)
+            return False
+
+    def on_click(self):
+        if not self.is_available():
+            self.button.setChecked(False)
+            return
+        try:
+            if self.button.isChecked():
+                current = self.feature.get()
+                self.previous = current if current != MAX_COOLING_MODE else MAX_COOLING_FALLBACK
+                log.info("Max cooling on: %s -> %s", current, MAX_COOLING_MODE)
+                self.feature.set(MAX_COOLING_MODE)
+            else:
+                target = self.previous or MAX_COOLING_FALLBACK
+                log.info("Max cooling off: back to %s", target)
+                self.feature.set(target)
+        except OSError as error:
+            log_error(error)
+            self.button.setChecked(not self.button.isChecked())
+        QtCore.QTimer.singleShot(300, self.update_view_from_feature)
+
+    def update_view_from_feature(self):
+        available = self.feature.exists() and self.is_available()
+        self.button.setDisabled(not available)
+        if not available:
+            self.button.setChecked(False)
+            self.button.setToolTip("This firmware does not offer a max-power mode.")
+            return
+        try:
+            current = self.feature.get()
+        except OSError as error:
+            log_error(error)
+            self.button.setDisabled(True)
+            return
+        self.button.setChecked(current == MAX_COOLING_MODE)
+        target = self.previous or MAX_COOLING_FALLBACK
+        self.button.setToolTip(
+            f"Fans at their loudest. Click again to return to {target}."
+            if current == MAX_COOLING_MODE
+            else "Switch to max-power for the loudest fans; click again to return to the current mode."
+        )
 
 
 class RefreshRateButtonsController:
@@ -2058,6 +2136,13 @@ class OverviewTab(QWidget):
             self.power_buttons[value] = button
             button_row.addWidget(button, 1)
         self.power_layout.addLayout(button_row)
+        self.max_cooling_button = QPushButton("Max cooling")
+        self.max_cooling_button.setCheckable(True)
+        self.max_cooling_button.setMinimumHeight(30)
+        self.max_cooling_button.setToolTip(
+            "Switch to max-power for the loudest fans; click again to return to the previous mode."
+        )
+        self.power_layout.addWidget(self.max_cooling_button)
         hint = QLabel("Eco, Balanced and Power pick the fan curve preset as well. Fn+Q switches the mode too.")
         hint.setProperty("role", "hint")
         hint.setWordWrap(True)
