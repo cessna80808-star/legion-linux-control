@@ -557,8 +557,22 @@ class PresetTrayController:
         self.update_view_from_feature()
 
     def update_view_from_feature(self):
+        if not self.actions:
+            return
+        names = list(self.model.fancurve_repo.get_names())
         for i, action in enumerate(self.actions):
-            name = list(self.model.fancurve_repo.get_names())[i]
+            try:
+                action.triggered.disconnect()
+            except Exception:  # pylint: disable=broad-exception-caught
+                pass
+            if i >= len(names):
+                # Fewer profiles than tray slots: keep the slot out of the way
+                # instead of failing on a missing list entry.
+                action.setText("No fan curve profile")
+                action.setCheckable(False)
+                action.setDisabled(True)
+                continue
+            name = names[i]
             action.setText(f"Apply preset {name}")
             action.setCheckable(False)
             action.setDisabled(not self.model.fancurve_repo.does_exists_by_name(name))
@@ -568,10 +582,6 @@ class PresetTrayController:
             def callback(_, pname=name):
                 self.on_action_click(pname)
 
-            try:
-                action.triggered.disconnect()
-            except Exception:  # pylint: disable=broad-exception-caught
-                pass
             action.triggered.connect(callback)
 
     def on_action_click(self, name):

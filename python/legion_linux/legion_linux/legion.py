@@ -1,6 +1,7 @@
 # pylint: disable=too-many-lines
 import os
 import glob
+import pwd
 from dataclasses import asdict, dataclass
 import shutil
 import time
@@ -35,14 +36,42 @@ DEFAULT_CONFIG_DIR = "/etc/legion_linux"
 
 
 def default_config_dir():
-    """Where settings and presets live. /etc needs root, so normal users get XDG."""
+    """Where settings and presets live.
+
+    A normal user gets the XDG directory. Root normally keeps /etc, but the
+    desktop entry starts the GUI through pkexec, and that root process must
+    read and write the invoking user's directory: otherwise it shows only
+    whatever presets happen to sit in /etc/legion_linux.
+    """
     override = os.environ.get("LEGION_LINUX_CONFIG_DIR")
     if override:
         return override
     if os.geteuid() == 0:
+        pkexec_uid = os.environ.get("PKEXEC_UID")
+        if pkexec_uid:
+            try:
+                home = pwd.getpwuid(int(pkexec_uid)).pw_dir
+            except (KeyError, ValueError):
+                home = None
+            if home:
+                return os.path.join(home, ".config", "legion_linux")
         return DEFAULT_CONFIG_DIR
     base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
     return os.path.join(base, "legion_linux")
+
+
+def hand_off_to_invoker(path):
+    """Give a file written by a pkexec-root process back to the invoking user."""
+    if os.geteuid() != 0:
+        return
+    pkexec_uid = os.environ.get("PKEXEC_UID")
+    if not pkexec_uid:
+        return
+    try:
+        uid = int(pkexec_uid)
+        os.chown(path, uid, pwd.getpwuid(uid).pw_gid)
+    except (KeyError, ValueError, OSError):
+        pass
 if kernel_version >= (7, 0, 0):
     LEGION_SYS_BASEPATH = "/sys/module/legion_laptop/drivers/platform:legion/legion"
 else:
@@ -124,6 +153,7 @@ class Serializable:
         log.info("Trying to save %s to %s", name, filename)
         with open(filename, "w", encoding=DEFAULT_ENCODING) as filepointer:
             filepointer.write(self.to_yaml())
+        hand_off_to_invoker(filename)
         log.info("Saved %s to %s", name, filename)
 
     @classmethod
