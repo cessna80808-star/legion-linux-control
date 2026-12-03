@@ -28,7 +28,9 @@ class FanCurvePlot(QWidget):
         self.editable = False
         self._drag = None
         self._drag_original = None
-        self.setMinimumSize(540, 290)
+        # Keep the plot compact so the editable table below it stays visible
+        # without scrolling on a 640-800 px tall window.
+        self.setMinimumSize(480, 195)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAccessibleName("Fan curve preview and drag editor")
@@ -80,7 +82,9 @@ class FanCurvePlot(QWidget):
         return rpm if isfinite(rpm) and rpm >= 0 else None
 
     def _bounds(self):
-        return QRectF(72, 48, max(1, self.width() - 102), max(1, self.height() - 150))
+        # The margins scale with the widget: a fixed 150 px footer squeezed
+        # the drawing area into a thin strip once the plot got shorter.
+        return QRectF(72, 40, max(1, self.width() - 102), max(1, self.height() - 96))
 
     def _maximum(self, rows):
         if self.level_tables:

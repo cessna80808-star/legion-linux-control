@@ -32,6 +32,17 @@ kernel_version = tuple(map(int, os.uname().release.split("-")[0].split(".")))
 
 DEFAULT_ENCODING = "utf8"
 DEFAULT_CONFIG_DIR = "/etc/legion_linux"
+
+
+def default_config_dir():
+    """Where settings and presets live. /etc needs root, so normal users get XDG."""
+    override = os.environ.get("LEGION_LINUX_CONFIG_DIR")
+    if override:
+        return override
+    if os.geteuid() == 0:
+        return DEFAULT_CONFIG_DIR
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, "legion_linux")
 if kernel_version >= (7, 0, 0):
     LEGION_SYS_BASEPATH = "/sys/module/legion_laptop/drivers/platform:legion/legion"
 else:
@@ -286,6 +297,29 @@ class EnumSettingFeature(Feature):
         return self.set(value)
 
     def get(self) -> str:
+        return self.value
+
+
+class IntSettingFeature(Feature):
+    """A whole number the application remembers (0 means "not set")."""
+
+    def __init__(self, name, value=0) -> None:
+        super().__init__()
+        self._name = name
+        self.value = int(value)
+
+    def name(self):
+        return self._name
+
+    def set(self, value):
+        log.info("Setting feature %s to %s", self.name(), value)
+        self.value = int(value)
+        self._notify()
+
+    def set_str_value(self, value: str):
+        return self.set(int(str(value).strip()))
+
+    def get(self) -> int:
         return self.value
 
 
@@ -546,6 +580,18 @@ class OverdriveFeature(BoolFileFeature):
 class GsyncFeature(BoolFileFeature):
     def __init__(self):
         super().__init__(os.path.join(LEGION_SYS_BASEPATH, "gsync"))
+
+
+class IGPUModeFeature(IntFileFeature):
+    """Whether the EC keeps the discrete GPU powered.
+
+    0 = hybrid (dGPU available), 1 = iGPU only (dGPU switched off), 2 = auto
+    (firmware switches it off on battery). Unlike the MUX/Hybrid Mode flag this
+    takes effect immediately and reads back, so the GUI can show it reliably.
+    """
+
+    def __init__(self):
+        super().__init__(os.path.join(LEGION_SYS_BASEPATH, "igpumode"), 0, 2, 1)
 
 
 class AlwaysOnUSBChargingFeature(BoolFileFeature):
@@ -1599,6 +1645,8 @@ class ApplicationModel:
     open_closed_to_tray: BoolSettingFeature
     enable_gui_monitoring: BoolSettingFeature
     icon_color_mode: EnumSettingFeature
+    dark_mode: BoolSettingFeature
+    refresh_hz: IntSettingFeature
 
     def __init__(self):
         self.automatic_close = BoolSettingFeature("automatic_close")
@@ -1617,6 +1665,14 @@ class ApplicationModel:
         # (e.g. Fn+Q), once legiond has re-applied its preset.
         self.auto_refresh_fancurve = BoolSettingFeature("auto_refresh_fancurve")
         self.auto_refresh_fancurve.set(True)
+
+        # Own dark theme instead of following the desktop, for desktops whose
+        # light and dark palettes are hard to tell apart or not to taste.
+        self.dark_mode = BoolSettingFeature("dark_mode")
+        self.dark_mode.set(False)
+
+        # Display refresh rate to restore at start; 0 leaves the desktop alone.
+        self.refresh_hz = IntSettingFeature("refresh_hz", 0)
 
         icon_color_modes = [
             NamedValue("always-color", "Always use colorful color scheme"),
@@ -2030,7 +2086,8 @@ class LegionModelFacade:
     monitors: List[Monitor]
 
     # pylint: disable=too-many-statements
-    def __init__(self, expect_hwmon=True, use_legion_cli_to_write=False, config_dir=DEFAULT_CONFIG_DIR):
+    def __init__(self, expect_hwmon=True, use_legion_cli_to_write=False, config_dir=None):
+        config_dir = default_config_dir() if config_dir is None else config_dir
         Feature.default_use_legion_cli_to_write = use_legion_cli_to_write
         log.info(get_dmesg())
         self.fancurve_io = FanCurveIO(expect_hwmon=expect_hwmon)
@@ -2054,6 +2111,7 @@ class LegionModelFacade:
         self.camera_power = CameraPowerFeature()
         self.overdrive = OverdriveFeature()
         self.gsync = GsyncFeature()
+        self.igpumode = IGPUModeFeature()
         self.platform_profile = PlatformProfileFeature()
         self.on_power_supply = IsOnPowerSupplyFeature()
         self.always_on_usb_charging = AlwaysOnUSBChargingFeature()
@@ -2104,6 +2162,9 @@ class LegionModelFacade:
         self.settings_manager.add_feature(self.app_model.enable_gui_monitoring)
         self.settings_manager.add_feature(self.app_model.auto_refresh_fancurve)
         self.settings_manager.add_feature(self.app_model.icon_color_mode)
+        self.settings_manager.add_feature(self.app_model.dark_mode)
+        self.settings_manager.add_feature(self.app_model.automatic_close)
+        self.settings_manager.add_feature(self.app_model.refresh_hz)
 
     def _replace_efi_file(self, original_file, new_file):
         subprocess.run(["chattr", "-i", original_file], check=True)

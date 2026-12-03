@@ -7,7 +7,6 @@ import os.path
 import glob
 import traceback
 import logging
-import random
 import time
 from math import isfinite
 from typing import List, Optional
@@ -41,6 +40,7 @@ from PyQt6.QtWidgets import (
 # pylint: disable=wrong-import-position
 sys.path.insert(0, os.path.dirname(__file__) + "/..")
 import legion_linux.legion
+from legion_linux import graphics_mode, refresh_rate
 from legion_linux.fan_curve_plot import FanCurvePlot
 from legion_linux.legion import (
     LegionModelFacade,
@@ -49,10 +49,152 @@ from legion_linux.legion import (
     FanCurveIO,
     FileFeature,
     IntFileFeature,
-    GsyncFeature,
     SystemNotificationSender,
     DiagnosticMsg,
 )
+
+# Palette-based stylesheet so light and dark desktops both look right:
+# only the accent colour is fixed. Font weights are never set on containers
+# (Qt propagates a container font to its children, which would embolden
+# every checkbox label).
+APP_STYLESHEET = """
+QWidget { font-size: 9.5pt; }
+QScrollArea { border: none; background: transparent; }
+QGroupBox {
+    border: 1px solid palette(mid);
+    border-radius: 6px;
+    margin-top: 12px;
+    padding: 12px 10px 8px 10px;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    subcontrol-position: top left;
+    left: 10px;
+    padding: 0 4px;
+    color: #2f81f7;
+}
+QTabWidget::pane { border: 1px solid palette(mid); border-radius: 6px; top: -1px; }
+QTabBar::tab {
+    padding: 7px 20px;
+    margin-right: 2px;
+    border: 1px solid transparent;
+    border-top-left-radius: 6px;
+    border-top-right-radius: 6px;
+}
+QTabBar::tab:selected { border: 1px solid palette(mid); }
+QTabBar::tab:hover { color: #2f81f7; }
+QPushButton {
+    min-height: 20px;
+    padding: 5px 16px;
+    border: 1px solid palette(mid);
+    border-radius: 5px;
+}
+QPushButton:hover { border-color: #2f81f7; }
+QPushButton:checked {
+    background: #2f81f7;
+    border: 1px solid #2f81f7;
+    color: #ffffff;
+}
+QPushButton[accent="true"] {
+    background: #2f81f7;
+    border: 1px solid #2f81f7;
+    color: #ffffff;
+}
+QPushButton[accent="true"]:hover { background: #1f6fe0; }
+QPushButton[accent="true"]:disabled {
+    background: palette(alternate-base);
+    border: 1px solid palette(mid);
+    color: palette(mid);
+}
+QLineEdit, QSpinBox, QComboBox {
+    min-height: 20px;
+    padding: 2px 5px;
+    border: 1px solid palette(mid);
+    border-radius: 4px;
+}
+QLineEdit:focus, QSpinBox:focus, QComboBox:focus { border-color: #2f81f7; }
+QLineEdit[mono="true"] { font-family: monospace; }
+QCheckBox { spacing: 8px; padding: 2px 0; }
+QLabel[role="section"] { color: palette(mid); }
+QLabel[role="hint"] { color: palette(mid); }
+QTextBrowser { font-family: monospace; font-size: 8.5pt; }
+"""
+
+# palette(mid) is fine for hints on a light window but too dark on a dark one,
+# so the dark theme brightens the two text roles and the group borders.
+DARK_STYLESHEET = (
+    APP_STYLESHEET
+    + """
+QLabel[role="hint"], QLabel[role="section"] { color: #b3b3b3; }
+QGroupBox { border-color: #4f4f4f; }
+QTabWidget::pane { border-color: #4f4f4f; }
+"""
+)
+
+# Captured before the theme is touched, so switching dark mode back off
+# returns the window to exactly the look the desktop gave it.
+THEME_ORIGINALS = None
+THEME_IS_DARK = None
+
+
+def dark_palette() -> QtGui.QPalette:
+    """Fusion palette with dark surfaces; the stylesheet only uses palette roles."""
+    palette = QtGui.QPalette()
+    role = QtGui.QPalette.ColorRole
+    group = QtGui.QPalette.ColorGroup
+    colours = {
+        role.Window: "#2b2b2b",
+        role.WindowText: "#e8e8e8",
+        role.Base: "#232323",
+        role.AlternateBase: "#303030",
+        role.ToolTipBase: "#303030",
+        role.ToolTipText: "#e8e8e8",
+        role.Text: "#e8e8e8",
+        role.Button: "#353535",
+        role.ButtonText: "#e8e8e8",
+        role.BrightText: "#ffffff",
+        role.Link: "#4d9bff",
+        role.Highlight: "#2f81f7",
+        role.HighlightedText: "#ffffff",
+        role.PlaceholderText: "#9a9a9a",
+        role.Mid: "#4a4a4a",
+        role.Midlight: "#565656",
+        role.Dark: "#1c1c1c",
+        role.Shadow: "#111111",
+    }
+    for color_role, colour in colours.items():
+        palette.setColor(color_role, QtGui.QColor(colour))
+    for color_role in (role.WindowText, role.Text, role.ButtonText):
+        palette.setColor(group.Disabled, color_role, QtGui.QColor("#6f6f6f"))
+    return palette
+
+
+def apply_theme(app, dark: bool):
+    """Switch the whole UI to the dark theme, or back to the desktop's own theme."""
+    # pylint: disable=global-statement
+    global THEME_ORIGINALS, THEME_IS_DARK
+    if app is None:
+        return
+    dark = bool(dark)
+    if THEME_ORIGINALS is None:
+        THEME_ORIGINALS = (app.style().objectName(), app.palette())
+        # The first call must really apply, whichever theme it asks for.
+        THEME_IS_DARK = not dark
+    if dark == THEME_IS_DARK:
+        return
+    THEME_IS_DARK = dark
+    style_name, light_palette = THEME_ORIGINALS
+    if dark:
+        # The desktop style (Breeze on KDE) draws from its own colours, so use
+        # Fusion, which follows the palette.
+        app.setStyle("Fusion")
+        app.setPalette(dark_palette())
+    else:
+        if style_name:
+            app.setStyle(style_name)
+        app.setPalette(light_palette)
+    app.setStyleSheet(DARK_STYLESHEET if dark else APP_STYLESHEET)
+
 
 # ACPI platform profile: the file legiond watches to detect power-mode
 # changes (see extra/service/legiond/modules/powerstate.h). A change here
@@ -192,6 +334,26 @@ def open_web_link():
 
 def open_star_link():
     QtGui.QDesktopServices.openUrl(QtCore.QUrl("https://github.com/johnfanv2/LenovoLegionLinux"))
+
+
+# The three power modes the overview page offers, in increasing order of power.
+# The remaining firmware modes (max-power, custom) stay available in Advanced.
+GRAPHICS_MODES = (
+    (0, "Hybrid", "The dGPU stays powered and the apps that ask for it use it. The normal setting."),
+    (1, "iGPU only", "The EC switches the dGPU off. Best battery life, but no games, CUDA or external screens."),
+    (2, "Auto", "The firmware switches the dGPU off on battery and back on when the charger is plugged in."),
+)
+
+POWER_MODE_BUTTONS = (
+    ("low-power", "Eco", "Lowest power draw: lowest clocks and the quietest fan curve."),
+    ("balanced", "Balanced", "Default mode: full clocks with an adaptive fan curve."),
+    ("performance", "Power", "Sustained maximum performance with the loudest fans."),
+)
+
+
+def legion_module_loaded():
+    """Whether legion_laptop created its sysfs interface (it is gone after a kernel update)."""
+    return os.path.exists(legion_linux.legion.LEGION_SYS_BASEPATH)
 
 
 class EnumFeatureController:
@@ -552,61 +714,77 @@ class IntFeatureController:
             log_error(ex)
 
 
-class HybridGsyncController:
-    gsynchybrid_feature: GsyncFeature
-    target_value: Optional[dict]
+class GraphicsModeController:
+    """Turn the discrete GPU on or off.
 
-    def __init__(
-        self,
-        gsynchybrid_feature: GsyncFeature,
-        current_state_label: QLabel,
-        activate_button: QPushButton,
-        deactivate_button: QPushButton,
-    ):
-        self.current_state_label = current_state_label
-        self.gsynchybrid_feature = gsynchybrid_feature
-        self.target_value = None
-        self.activate_button = activate_button
-        self.deactivate_button = deactivate_button
-        self.activate_button.clicked.connect(self.activate)
-        self.deactivate_button.clicked.connect(self.deactivate)
+    The internal screen never moves: this laptop switches its display with
+    Advanced Optimus, which Linux cannot drive. What the firmware does let us
+    change is whether the embedded controller keeps the dGPU powered at all,
+    and that happens immediately - in iGPU-only mode the NVIDIA GPU leaves the
+    PCI bus, which is also how the state is read back here.
+    """
 
-    def activate(self):
-        log_ui_feature_action(self.activate_button, self.gsynchybrid_feature)
-        self.gsynchybrid_feature.set(True)
-        self.target_value = True
-        self.update_view_from_feature()
+    def __init__(self, view: "OverviewTab", igpumode_feature: IntFileFeature):
+        self.view = view
+        self.igpumode_feature = igpumode_feature
+        for value, button in view.graphics_buttons.items():
+            button.clicked.connect(lambda _checked=False, selected=value: self.select(selected))
+        self.update_view()
 
-    def deactivate(self):
-        log_ui_feature_action(self.deactivate_button, self.gsynchybrid_feature)
-        self.gsynchybrid_feature.set(False)
-        self.target_value = False
-        self.update_view_from_feature()
-
-    def update_feature_from_view(self, _):
-        pass
-
-    def update_view_from_feature(self):
+    def select(self, value: int):
+        log_ui_feature_action(self.view.graphics_buttons[value], self.igpumode_feature)
         try:
-            if not self.gsynchybrid_feature.exists():
-                current_val_str = "not found"
-            else:
-                value = self.gsynchybrid_feature.get()
-                if value:
-                    current_val_str = "current: active"
-                else:
-                    current_val_str = "current: inactive"
-        except Exception as ex:  # pylint: disable=broad-exception-caught
-            current_val_str = "error"
-            log_error(ex)
+            self.igpumode_feature.set(value)
+        except OSError as error:
+            log_error(error)
+            self.view.graphics_status_label.setStyleSheet("color: #c0392b;")
+            self.view.graphics_status_label.setText(
+                f"Cannot change the dGPU mode: {error.strerror or error}. Start the GUI with sudo."
+            )
+            return
+        self.update_view()
+        # The EC needs a moment to power the GPU up or down.
+        QTimer.singleShot(2000, self.update_view)
 
-        if self.target_value is None:
-            target_val_str = ""
-        elif self.target_value:
-            target_val_str = "- target: active (restart required)"
+    def requested_mode(self) -> Optional[int]:
+        try:
+            if not self.igpumode_feature.exists():
+                return None
+            return self.igpumode_feature.get()
+        except OSError as error:
+            log_error(error)
+            return None
+
+    def update_view(self):
+        panel = graphics_mode.panel_gpu()
+        discrete = graphics_mode.discrete_gpu()
+        if discrete is None:
+            self.view.graphics_state_label.setText("dGPU off - the laptop runs on the iGPU")
         else:
-            target_val_str = "- target: inactive (restart required)"
-        self.current_state_label.setText(current_val_str + " " + target_val_str)
+            self.view.graphics_state_label.setText("dGPU on - hybrid graphics")
+
+        details = []
+        if panel is not None:
+            details.append(f"Internal screen: {panel['name']} ({panel['connector']}).")
+        if discrete is None:
+            details.append("The NVIDIA GPU is switched off and no longer on the PCI bus.")
+        else:
+            details.append(f"NVIDIA GPU present at {discrete['pci']}, used by the apps that ask for it.")
+        self.view.graphics_detail_label.setText(" ".join(details))
+
+        requested = self.requested_mode()
+        for value, button in self.view.graphics_buttons.items():
+            button.setEnabled(requested is not None)
+            button.setChecked(value == requested)
+        if requested is None:
+            self.view.graphics_status_label.setStyleSheet("")
+            self.view.graphics_status_label.setText(
+                "This laptop does not expose the dGPU power switch (the igpumode attribute is missing)."
+            )
+            return
+        label = next((text for value, text, _ in GRAPHICS_MODES if value == requested), str(requested))
+        self.view.graphics_status_label.setStyleSheet("")
+        self.view.graphics_status_label.setText(f"Mode: {label}.")
 
 
 class LegionController:
@@ -620,7 +798,6 @@ class LegionController:
     touchpad_controller: BoolFeatureController
     camera_power_controller: BoolFeatureController
     overdrive_controller: BoolFeatureController
-    hybrid_gsync_controller: HybridGsyncController
     batteryconservation_controller: BoolFeatureController
     always_on_usb_controller: BoolFeatureController
     instant_boot_ac_controller: BoolFeatureController
@@ -651,6 +828,7 @@ class LegionController:
     enable_gui_monitoring_controller: BoolFeatureController
     auto_refresh_fancurve_controller: BoolFeatureController
     icon_color_mode_controller: EnumFeatureController
+    dark_mode_controller: BoolFeatureController
 
     # tray
     batteryconservation_tray_controller: BoolFeatureTrayController
@@ -665,6 +843,7 @@ class LegionController:
         self.model = LegionModelFacade(expect_hwmon=expect_hwmon, use_legion_cli_to_write=use_legion_cli_to_write)
         self.app = app
         self.view_fancurve = None
+        self.view_overview = None
         self.view_otheroptions = None
         self.main_window = None
         self.log_view = None
@@ -702,10 +881,10 @@ class LegionController:
         )
         self.overdrive_controller = BoolFeatureController(self.view_otheroptions.overdrive_check, self.model.overdrive)
         self.batteryconservation_controller = BoolFeatureController(
-            self.view_otheroptions.batteryconservation_check, self.model.battery_conservation
+            self.view_overview.batteryconservation_check, self.model.battery_conservation
         )
         self.rapid_charging_controller = BoolFeatureController(
-            self.view_otheroptions.rapid_charging_check, self.model.rapid_charging
+            self.view_overview.rapid_charging_check, self.model.rapid_charging
         )
         self.batteryconservation_controller.dependent_controllers.append(self.rapid_charging_controller)
         self.rapid_charging_controller.dependent_controllers.append(self.batteryconservation_controller)
@@ -721,11 +900,8 @@ class LegionController:
         self.power_mode_controller = EnumFeatureController(
             self.view_otheroptions.power_mode_combo, self.model.platform_profile
         )
-        self.hybrid_gsync_controller = HybridGsyncController(
-            gsynchybrid_feature=self.model.gsync,
-            current_state_label=self.view_otheroptions.hybrid_state_label,
-            activate_button=self.view_otheroptions.hybrid_activate_button,
-            deactivate_button=self.view_otheroptions.hybrid_deactivate_button,
+        self.power_buttons_controller = PowerModeButtonsController(
+            self.view_overview.power_buttons, self.model.platform_profile
         )
 
         # power limits
@@ -763,6 +939,22 @@ class LegionController:
         self.ioport_light_controller = BoolFeatureController(
             self.view_otheroptions.ioport_light_check, self.model.ioport_light
         )
+        # A greyed-out control that this laptop cannot offer reads like a
+        # broken button, so hide it and its empty section instead.
+        self.view_otheroptions.update_availability(
+            {
+                self.view_otheroptions.fnlock_check: self.model.fn_lock,
+                self.view_otheroptions.winkey_check: self.model.winkey,
+                self.view_otheroptions.touchpad_check: self.model.touchpad,
+                self.view_otheroptions.camera_power_check: self.model.camera_power,
+                self.view_otheroptions.overdrive_check: self.model.overdrive,
+                self.view_otheroptions.always_on_usb_check: self.model.always_on_usb_charging,
+                self.view_otheroptions.instant_boot_ac_check: self.model.instant_boot_ac,
+                self.view_otheroptions.instant_boot_usb_pd_check: self.model.instant_boot_usb_pd,
+                self.view_otheroptions.ylogo_light_check: self.model.ylogo_light,
+                self.view_otheroptions.ioport_light_check: self.model.ioport_light,
+            }
+        )
 
         # services and automation
         self.power_profiles_deamon_service_controller = BoolFeatureController(
@@ -781,6 +973,10 @@ class LegionController:
         self.open_closed_to_tray = BoolFeatureController(
             self.view_automation.open_closed_to_tray_check, self.model.app_model.open_closed_to_tray
         )
+        self.dark_mode_controller = BoolFeatureController(
+            self.view_automation.dark_mode_check, self.model.app_model.dark_mode
+        )
+        self.view_automation.dark_mode_check.toggled.connect(self.on_dark_mode_toggled)
         self.enable_gui_monitoring_controller = BoolFeatureController(
             self.view_automation.enable_gui_monitoring_check, self.model.app_model.enable_gui_monitoring
         )
@@ -803,6 +999,8 @@ class LegionController:
         self.update_other_gui()
         self.update_power_gui(True)
         self.update_automation()
+        self.view_overview.show_module_notice(legion_module_loaded())
+        self.update_overview()
         self.view_fancurve.set_presets(self.model.fancurve_repo.get_names())
         self.main_window.show_root_dialog = self.show_root_dialog
 
@@ -880,7 +1078,22 @@ class LegionController:
         self.cpu_overclock.update_view_from_feature()
         self.gpu_overclock.update_view_from_feature()
         self.overdrive_controller.update_view_from_feature()
-        self.hybrid_gsync_controller.update_view_from_feature()
+
+    def update_overview(self):
+        """Refresh the overview page: power buttons, battery and refresh rate."""
+        self.power_buttons_controller.update_view_from_feature()
+        self.batteryconservation_controller.update_view_from_feature()
+        self.rapid_charging_controller.update_view_from_feature()
+        self.view_overview.refresh_rate_controller.update_view_from_feature()
+        self.view_overview.graphics_controller.update_view()
+        try:
+            capacity = self.model.battery_capacity_perc.get()
+            on_ac = self.model.on_power_supply.get()
+        except OSError as ex:
+            log_error(ex)
+            return
+        source = "on AC power" if on_ac else "on battery"
+        self.view_overview.battery_status_label.setText(f"Battery {capacity:.0f}% · {source}")
 
     def update_power_gui(self, update_bounds=False):
         self.power_mode_controller.update_view_from_feature(0, update_items=update_bounds)
@@ -923,6 +1136,7 @@ class LegionController:
                 f"Cannot read the fan curve: {self.fancurve_error}. "
                 "Writing is disabled. Use Read from HW to retry; sensor monitoring remains available."
             )
+            self.view_fancurve.note_label2.setStyleSheet("color: #c0392b;")
         elif self.model.fancurve_io.hwmon_path and not exists:
             self.view_fancurve.note_label2.setText(
                 "Custom fan curves are not supported on this laptop. "
@@ -941,11 +1155,15 @@ class LegionController:
         )
         self.view_fancurve.load_button.setEnabled(exists)
 
+    def on_dark_mode_toggled(self, enabled: bool):
+        apply_theme(QApplication.instance(), enabled)
+
     def update_automation(self):
         self.power_profiles_deamon_service_controller.update_view_from_feature()
         self.lenovo_legion_laptop_support_service_controller.update_view_from_feature()
         self.close_to_tray_controller.update_view_from_feature()
         self.open_closed_to_tray.update_view_from_feature()
+        self.dark_mode_controller.update_view_from_feature()
         self.legion_gui_autstart_controller.update_view_from_feature()
         self.enable_gui_monitoring_controller.update_view_from_feature()
         self.auto_refresh_fancurve_controller.update_view_from_feature()
@@ -975,6 +1193,8 @@ class LegionController:
 
     def on_platform_profile_changed(self, path):
         """Schedule a fan-curve re-read once legiond has re-applied its preset."""
+        # Fn+Q (or another program) changed the mode: keep the overview in sync.
+        self.power_buttons_controller.update_view_from_feature()
         if not self.model.app_model.auto_refresh_fancurve.get():
             return
         log.info("Platform profile changed (%s); scheduling a fan-curve refresh", path)
@@ -1068,10 +1288,41 @@ class LegionController:
         self.log_view.log_out.insertPlainText(msg + "\n")
 
     def save_settings(self):
+        """Store the app preferences. Hardware settings are applied when clicked."""
         try:
             self.model.save_settings()
         except PermissionError as err:
             log_error(err)
+            if self.main_window is not None:
+                self.main_window.set_status(f"Could not save the preferences: {err}", error=True)
+            return
+        if self.main_window is not None:
+            self.main_window.set_status("Preferences saved.")
+
+    def enable_settings_autosave(self):
+        """Persist preferences when they change, not only on quit."""
+        app_model = self.model.app_model
+        for feature in (
+            app_model.dark_mode,
+            app_model.automatic_close,
+            app_model.close_to_tray,
+            app_model.open_closed_to_tray,
+            app_model.enable_gui_monitoring,
+            app_model.auto_refresh_fancurve,
+            app_model.icon_color_mode,
+            app_model.refresh_hz,
+        ):
+            feature.add_callback(self.on_setting_changed)
+
+    def on_setting_changed(self, _feature):
+        self.save_settings()
+
+    def apply_preferred_refresh_rate(self):
+        """Restore the remembered refresh rate once the overview exists."""
+        hz = self.model.app_model.refresh_hz.get()
+        view = getattr(self, "view_overview", None)
+        if hz and view is not None and hz in view.refresh_rate_controller.buttons:
+            view.refresh_rate_controller.apply(hz)
 
     def app_close_and_save(self):
         self.stop_monitoring()
@@ -1107,16 +1358,16 @@ class FanCurveEntryView:
     def __init__(self, point_id, layout):
         self.point_id_label = QLabel(f"{point_id}")
         self.point_id_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.fan_speed1_edit = QLineEdit()
-        self.fan_speed2_edit = QLineEdit()
-        self.cpu_lower_temp_edit = QLineEdit()
-        self.cpu_upper_temp_edit = QLineEdit()
-        self.gpu_lower_temp_edit = QLineEdit()
-        self.gpu_upper_temp_edit = QLineEdit()
-        self.ic_lower_temp_edit = QLineEdit()
-        self.ic_upper_temp_edit = QLineEdit()
-        self.accel_edit = QLineEdit()
-        self.decel_edit = QLineEdit()
+        self.fan_speed1_edit = self._make_edit()
+        self.fan_speed2_edit = self._make_edit()
+        self.cpu_lower_temp_edit = self._make_edit()
+        self.cpu_upper_temp_edit = self._make_edit()
+        self.gpu_lower_temp_edit = self._make_edit()
+        self.gpu_upper_temp_edit = self._make_edit()
+        self.ic_lower_temp_edit = self._make_edit()
+        self.ic_upper_temp_edit = self._make_edit()
+        self.accel_edit = self._make_edit()
+        self.decel_edit = self._make_edit()
         self.edits = (
             self.fan_speed1_edit,
             self.fan_speed2_edit,
@@ -1130,6 +1381,7 @@ class FanCurveEntryView:
             self.decel_edit,
         )
 
+        layout.setColumnMinimumWidth(point_id, 62)
         layout.addWidget(self.point_id_label, 0, point_id)
         layout.addWidget(self.fan_speed1_edit, 1, point_id)
         layout.addWidget(self.fan_speed2_edit, 2, point_id)
@@ -1141,6 +1393,17 @@ class FanCurveEntryView:
         layout.addWidget(self.ic_upper_temp_edit, 8, point_id)
         layout.addWidget(self.accel_edit, 9, point_id)
         layout.addWidget(self.decel_edit, 10, point_id)
+
+    @staticmethod
+    def _make_edit():
+        # Narrow, right-aligned monospace boxes keep the ten points readable
+        # as a table instead of a wall of full-width inputs.
+        edit = QLineEdit()
+        edit.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        edit.setMinimumWidth(52)
+        edit.setMaximumWidth(68)
+        edit.setProperty("mono", True)
+        return edit
 
     def set(self, entry: FanCurveEntry):
         self.fan_speed1_edit.setText(str(entry.fan1_speed))
@@ -1225,6 +1488,17 @@ class FanCurveTab(QWidget):
     ):
         self._updating_preview = True
         self.minfancurve_check.setDisabled(not has_minifancurve or not enabled)
+        available = {
+            "fan_speed2": has_fan_2_speed,
+            "accel": has_acceleration_curve,
+            "decel": has_acceleration_curve,
+        }
+        for name in FanCurveIO.temperature_files:
+            available[name] = name in temperature_fields
+        for name, (label, edits) in self.optional_rows.items():
+            label.setVisible(available[name])
+            for edit in edits:
+                edit.setVisible(available[name])
         empty_entry = FanCurveEntry(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
         for index, entry_view in enumerate(self.entry_edits):
             entry_view.set(empty_entry)
@@ -1284,48 +1558,74 @@ class FanCurveTab(QWidget):
 
     def init_ui(self):
         # pylint: disable=too-many-statements
-        self.fancurve_group = QGroupBox("Fan Curve")
+        self.fancurve_group = QGroupBox("Fan Curve Table")
         self.layout = QGridLayout()
-        self.point_id_label = QLabel("Point ID")
-        self.fan_speed1_label = QLabel("Fan 1 Speed [rpm]")
-        self.fan_speed2_label = QLabel("Fan 2 Speed [rpm]")
-        self.cpu_lower_temp_label = QLabel("CPU Lower Temp. [°C]")
-        self.cpu_upper_temp_label = QLabel("CPU Upper Temp. [°C]")
-        self.gpu_lower_temp_label = QLabel("GPU Lower Temp. [°C]")
-        self.gpu_upper_temp_label = QLabel("GPU Upper Temp. [°C]")
-        self.ic_lower_temp_label = QLabel("IC Lower Temp. [°C]")
-        self.ic_upper_temp_label = QLabel("IC Upper Temp. [°C]")
-        self.accel_label = QLabel("Acceleration  Time [s]")
-        self.decel_label = QLabel("Deceleration Time [s]")
-        self.minfancurve_check = QCheckBox("Minifancurve if too cold")
-        self.minfancurve_check.setToolTip(
-            "When enabled, the embedded controller switches to a built-in 4-point fan curve "
-            "after staying cool for several minutes. Uncheck and click Apply to HW to keep "
-            "your full fan curve active at all temperatures."
+        self.layout.setVerticalSpacing(4)
+        self.layout.setHorizontalSpacing(6)
+        self.point_id_label = QLabel("Point")
+        self.fan_speed1_label = QLabel("Fan 1 [rpm]")
+        self.fan_speed2_label = QLabel("Fan 2 [rpm]")
+        self.cpu_lower_temp_label = QLabel("CPU low [°C]")
+        self.cpu_upper_temp_label = QLabel("CPU high [°C]")
+        self.gpu_lower_temp_label = QLabel("GPU low [°C]")
+        self.gpu_upper_temp_label = QLabel("GPU high [°C]")
+        self.ic_lower_temp_label = QLabel("IC low [°C]")
+        self.ic_upper_temp_label = QLabel("IC high [°C]")
+        self.accel_label = QLabel("Accel. [s]")
+        self.decel_label = QLabel("Decel. [s]")
+        self.row_labels = (
+            self.point_id_label,
+            self.fan_speed1_label,
+            self.fan_speed2_label,
+            self.cpu_lower_temp_label,
+            self.cpu_upper_temp_label,
+            self.gpu_lower_temp_label,
+            self.gpu_upper_temp_label,
+            self.ic_lower_temp_label,
+            self.ic_upper_temp_label,
+            self.accel_label,
+            self.decel_label,
         )
-        self.lockfancontroller_check = QCheckBox(
-            "Lock fan controller, lock temperature sensors, and lock current fan speed"
-        )
-        self.maximumfanspeed_check = QCheckBox(
-            "Set speed to maximum fan speed (often only in custom power mode possible)"
-        )
-        self.layout.addWidget(self.point_id_label, 0, 0)
-        self.layout.addWidget(self.fan_speed1_label, 1, 0)
-        self.layout.addWidget(self.fan_speed2_label, 2, 0)
-        self.layout.addWidget(self.cpu_lower_temp_label, 3, 0)
-        self.layout.addWidget(self.cpu_upper_temp_label, 4, 0)
-        self.layout.addWidget(self.gpu_lower_temp_label, 5, 0)
-        self.layout.addWidget(self.gpu_upper_temp_label, 6, 0)
-        self.layout.addWidget(self.ic_lower_temp_label, 7, 0)
-        self.layout.addWidget(self.ic_upper_temp_label, 8, 0)
-        self.layout.addWidget(self.accel_label, 9, 0)
-        self.layout.addWidget(self.decel_label, 10, 0)
-        self.layout.addWidget(self.minfancurve_check, 11, 0, 1, 10)
-        self.layout.addWidget(self.lockfancontroller_check, 12, 0, 1, 10)
-        self.layout.addWidget(self.maximumfanspeed_check, 13, 0, 1, 10)
+        for row, label in enumerate(self.row_labels):
+            self.layout.addWidget(label, row, 0)
         for i in range(1, 11):
             self.create_fancurve_entry_view(self.layout, i)
-        self.fancurve_group.setLayout(self.layout)
+
+        # Rows the firmware does not expose are hidden instead of shown as a
+        # block of dead, greyed-out zeros: the table then only lists fields
+        # that actually accept input on this laptop.
+        self.optional_rows = {
+            "fan_speed2": (self.fan_speed2_label, [view.fan_speed2_edit for view in self.entry_edits]),
+            "accel": (self.accel_label, [view.accel_edit for view in self.entry_edits]),
+            "decel": (self.decel_label, [view.decel_edit for view in self.entry_edits]),
+        }
+        for name in FanCurveIO.temperature_files:
+            self.optional_rows[name] = (
+                getattr(self, f"{name}_label"),
+                [getattr(view, f"{name}_edit") for view in self.entry_edits],
+            )
+
+        self.load_button = QPushButton("Read from HW")
+        self.write_button = QPushButton("Apply to HW")
+        self.write_button.setProperty("accent", True)
+        self.write_button.setToolTip(
+            "Write the table to the embedded controller (the only action that changes the fans)."
+        )
+        self.note_label = QLabel("Toggling the power mode (Fn + Q) replaces the curve with the firmware default.")
+        self.note_label.setProperty("role", "hint")
+        self.note_label.setWordWrap(True)
+        self.load_button.clicked.connect(self.controller.on_read_fan_curve_from_hw)
+        self.write_button.clicked.connect(self.controller.on_write_fan_curve_to_hw)
+        action_bar = QHBoxLayout()
+        action_bar.addWidget(self.load_button)
+        action_bar.addWidget(self.write_button)
+        action_bar.addStretch()
+        action_bar.addWidget(self.note_label, 2)
+        table_layout = QVBoxLayout()
+        table_layout.addLayout(action_bar)
+        table_layout.addLayout(self.layout)
+        self.fancurve_group.setLayout(table_layout)
+
         self.curve_plot = FanCurvePlot(self.entry_edits, self)
         for entry_view in self.entry_edits:
             for field in entry_view.edits:
@@ -1334,28 +1634,30 @@ class FanCurveTab(QWidget):
         plot_layout = QVBoxLayout()
         plot_layout.addWidget(self.curve_plot)
         plot_hint = QLabel(
-            "Drag a dot vertically for speed or horizontally to shift both temperature bounds. "
-            "Drag a square to edit only the lower bound; hover for exact values, Esc cancels. "
-            "Shared-level curves use one line for both fans. Only Apply to HW writes hardware."
+            "Drag a dot for speed or horizontally to shift both temperature bounds; "
+            "drag a square to edit only the lower bound. Only Apply to HW writes."
         )
+        plot_hint.setProperty("role", "hint")
         plot_hint.setWordWrap(True)
         plot_layout.addWidget(plot_hint)
         self.plot_group.setLayout(plot_layout)
 
-        self.button1_group = QGroupBox("Fancurve Hardware")
-        self.button1_layout = QGridLayout()
+        self.controller_group = QGroupBox("Fan Controller")
+        controller_layout = QVBoxLayout()
+        self.minfancurve_check = QCheckBox("Minifancurve if too cold")
+        self.minfancurve_check.setToolTip(
+            "When enabled, the embedded controller switches to a built-in 4-point fan curve "
+            "after staying cool for several minutes. Uncheck and click Apply to HW to keep "
+            "your full fan curve active at all temperatures."
+        )
+        self.lockfancontroller_check = QCheckBox("Lock fan controller, sensors and current fan speed")
+        self.maximumfanspeed_check = QCheckBox("Maximum fan speed (often only in custom power mode)")
+        controller_layout.addWidget(self.minfancurve_check)
+        controller_layout.addWidget(self.lockfancontroller_check)
+        controller_layout.addWidget(self.maximumfanspeed_check)
+        self.controller_group.setLayout(controller_layout)
 
-        self.load_button = QPushButton("Read from HW")
-        self.write_button = QPushButton("Apply to HW")
-        self.note_label = QLabel("Fan curve is reset to default if you toggle power mode (Fn + Q).")
-        self.load_button.clicked.connect(self.controller.on_read_fan_curve_from_hw)
-        self.write_button.clicked.connect(self.controller.on_write_fan_curve_to_hw)
-        self.button1_group.setLayout(self.button1_layout)
-        self.button1_layout.addWidget(self.load_button, 0, 0)
-        self.button1_layout.addWidget(self.write_button, 0, 1)
-        self.button1_layout.addWidget(self.note_label, 1, 0)
-
-        self.button2_group = QGroupBox("Fancurve Preset")
+        self.button2_group = QGroupBox("Fan Curve Presets")
         self.button2_layout = QGridLayout()
         self.save_to_preset_button = QPushButton("Save to Preset")
         self.load_from_preset_button = QPushButton("Load from Preset")
@@ -1363,29 +1665,251 @@ class FanCurveTab(QWidget):
         self.load_from_preset_button.clicked.connect(self.controller.on_load_from_preset)
         self.preset_combobox = QComboBox(self)
         self.button2_group.setLayout(self.button2_layout)
-        self.button2_layout.addWidget(self.preset_combobox, 0, 0)
+        self.button2_layout.addWidget(self.preset_combobox, 0, 0, 1, 2)
         self.button2_layout.addWidget(self.save_to_preset_button, 1, 0)
         self.button2_layout.addWidget(self.load_from_preset_button, 1, 1)
 
+        in_action_row = QHBoxLayout()
+        in_action_row.addWidget(self.controller_group, 1)
+        in_action_row.addWidget(self.button2_group, 0)
+
         self.main_layout = QVBoxLayout()
         self.main_layout.addWidget(self.plot_group, 0)
-        self.main_layout.addWidget(self.fancurve_group, 1)
-        self.main_layout.addWidget(self.button1_group, 1)
-        self.main_layout.addWidget(self.button2_group, 2)
+        self.main_layout.addWidget(self.fancurve_group, 0)
+        self.main_layout.addLayout(in_action_row)
 
         self.note_label2 = QLabel(
-            "Greyed out features are not available. If most features are greyed out, "
-            "the driver is not loaded properly or hwmon directory not found.\nIf features are marked "
-            "red, an unexpected error has occurred while accessing the hardware and you should notify the maintainer."
+            "Greyed out settings are not available on this laptop; red marks an unexpected "
+            "error while talking to the hardware."
         )
-        self.note_label2.setStyleSheet("color: red;")
+        self.note_label2.setStyleSheet("color: palette(mid);")
         self.default_note_text = self.note_label2.text()
         self.default_note_style = self.note_label2.styleSheet()
         self.note_label2.setWordWrap(True)
-        self.main_layout.addWidget(self.note_label2, 3)
+        self.main_layout.addWidget(self.note_label2, 0)
 
         self.setLayout(self.main_layout)
 
+
+class PowerModeButtonsController:
+    """Eco/Balanced/Power buttons: the everyday power-mode switch."""
+
+    def __init__(self, buttons, feature: FileFeature):
+        self.buttons = buttons
+        self.feature = feature
+        for value, button in buttons.items():
+            button.clicked.connect(lambda _checked=False, v=value: self.apply(v))
+
+    def apply(self, value: str):
+        log.info("Setting power mode %s", value)
+        try:
+            self.feature.set(value)
+        except OSError as ex:
+            log_error(ex)
+        QtCore.QTimer.singleShot(300, self.update_view_from_feature)
+
+    def update_view_from_feature(self):
+        enabled = self.feature.exists()
+        current = None
+        if enabled:
+            try:
+                current = self.feature.get()
+            except OSError as ex:
+                log_error(ex)
+                enabled = False
+        for value, button in self.buttons.items():
+            button.setDisabled(not enabled)
+            button.setChecked(value == current)
+
+
+class RefreshRateButtonsController:
+    """Refresh-rate buttons for the built-in panel (KDE Plasma only)."""
+
+    def __init__(self, layout: QHBoxLayout, status_label: QLabel, on_change=None):
+        self.layout = layout
+        self.status_label = status_label
+        self.on_change = on_change
+        self.buttons = {}
+        self.update_view_from_feature()
+
+    def _rebuild(self, rates):
+        for button in self.buttons.values():
+            self.layout.removeWidget(button)
+            button.deleteLater()
+        self.buttons = {}
+        for hz in rates:
+            button = QPushButton(f"{hz} Hz")
+            button.setCheckable(True)
+            button.setMinimumHeight(30)
+            button.clicked.connect(lambda _checked=False, value=hz: self.apply(value))
+            self.buttons[hz] = button
+            self.layout.addWidget(button, 1)
+
+    def apply(self, hz: int):
+        try:
+            applied = refresh_rate.set_refresh(hz)
+        except refresh_rate.RefreshRateError as ex:
+            log_error(ex)
+            self.status_label.setStyleSheet("color: #c0392b;")
+            self.status_label.setText(f"Could not change the refresh rate: {ex}")
+            self.update_view_from_feature()
+            return
+        self.status_label.setStyleSheet("")
+        self.status_label.setText(f"Refresh rate set to {applied} Hz.")
+        self.update_view_from_feature()
+        if self.on_change is not None:
+            self.on_change(applied)
+
+    def update_view_from_feature(self):
+        try:
+            current_panel = refresh_rate.panel()
+        except refresh_rate.RefreshRateError as ex:
+            self.status_label.setStyleSheet("")
+            self.status_label.setText(str(ex))
+            return
+        if current_panel is None or not current_panel.modes:
+            self.status_label.setText("No switchable display was found.")
+            return
+        rates = refresh_rate.panel_rates(current_panel)
+        if sorted(rates) != sorted(self.buttons):
+            self._rebuild(rates)
+        current = current_panel.current.hz if current_panel.current is not None else None
+        for hz, button in self.buttons.items():
+            button.setChecked(hz == current)
+
+
+class OverviewTab(QWidget):
+    """The everyday page: graphics, power mode, battery and display."""
+
+    def __init__(self, controller: "LegionController"):
+        super().__init__()
+        self.controller = controller
+        self.power_buttons = {}
+        self.init_graphics_ui()
+        self.init_power_ui()
+        self.init_battery_ui()
+        self.init_display_ui()
+        self.init_ui()
+        self.refresh_rate_controller = RefreshRateButtonsController(
+            self.hz_layout, self.display_status_label, on_change=self.remember_refresh_rate
+        )
+        self.graphics_controller = GraphicsModeController(self, controller.model.igpumode)
+        controller.view_overview = self
+
+    def init_graphics_ui(self):
+        self.graphics_group = QGroupBox("Graphics")
+        self.graphics_layout = QVBoxLayout()
+        self.graphics_group.setLayout(self.graphics_layout)
+
+        self.graphics_state_label = QLabel("")
+        self.graphics_state_label.setStyleSheet("font-size: 16pt;")
+        self.graphics_layout.addWidget(self.graphics_state_label)
+
+        self.graphics_detail_label = QLabel("")
+        self.graphics_detail_label.setProperty("role", "hint")
+        self.graphics_detail_label.setWordWrap(True)
+        self.graphics_layout.addWidget(self.graphics_detail_label)
+
+        button_row = QHBoxLayout()
+        self.graphics_buttons = {}
+        for value, label, tooltip in GRAPHICS_MODES:
+            button = QPushButton(label)
+            button.setCheckable(True)
+            button.setMinimumHeight(44)
+            button.setToolTip(tooltip)
+            self.graphics_buttons[value] = button
+            button_row.addWidget(button, 1)
+        self.graphics_layout.addLayout(button_row)
+
+        note = QLabel(
+            "The internal screen stays on the iGPU: this laptop switches its display with Advanced Optimus, which "
+            "Linux cannot drive, and its firmware has no MUX switch, so there is no dGPU-only display mode to "
+            "pick here. What the switch below changes is whether the dGPU is powered; to run one program on the "
+            "dGPU, launch it with legion_dgpu.py (e.g. as a Steam launch option)."
+        )
+        note.setProperty("role", "hint")
+        note.setWordWrap(True)
+        self.graphics_layout.addWidget(note)
+
+        self.graphics_status_label = QLabel("")
+        self.graphics_status_label.setProperty("role", "hint")
+        self.graphics_status_label.setWordWrap(True)
+        self.graphics_layout.addWidget(self.graphics_status_label)
+
+    def init_power_ui(self):
+        self.power_group = QGroupBox("Power mode")
+        self.power_layout = QVBoxLayout()
+        self.power_group.setLayout(self.power_layout)
+        button_row = QHBoxLayout()
+        for value, label, tooltip in POWER_MODE_BUTTONS:
+            button = QPushButton(label)
+            button.setCheckable(True)
+            button.setMinimumHeight(34)
+            button.setToolTip(tooltip)
+            self.power_buttons[value] = button
+            button_row.addWidget(button, 1)
+        self.power_layout.addLayout(button_row)
+        hint = QLabel("Eco, Balanced and Power pick the fan curve preset as well. Fn+Q switches the mode too.")
+        hint.setProperty("role", "hint")
+        hint.setWordWrap(True)
+        self.power_layout.addWidget(hint)
+
+    def init_battery_ui(self):
+        self.battery_group = QGroupBox("Battery")
+        self.battery_layout = QVBoxLayout()
+        self.battery_group.setLayout(self.battery_layout)
+        self.batteryconservation_check = QCheckBox("Conservation mode (stops charging at about 60 %)")
+        self.batteryconservation_check.setToolTip(
+            "Holding the battery below full keeps it cool and slows ageing while the laptop stays plugged in."
+        )
+        self.rapid_charging_check = QCheckBox("Rapid charging (faster, more heat)")
+        self.battery_status_label = QLabel("")
+        self.battery_status_label.setProperty("role", "hint")
+        self.battery_layout.addWidget(self.batteryconservation_check)
+        self.battery_layout.addWidget(self.rapid_charging_check)
+        self.battery_layout.addWidget(self.battery_status_label)
+
+    def init_display_ui(self):
+        self.display_group = QGroupBox("Display")
+        self.display_layout = QVBoxLayout()
+        self.display_group.setLayout(self.display_layout)
+        self.hz_layout = QHBoxLayout()
+        self.display_layout.addLayout(self.hz_layout)
+        self.display_status_label = QLabel(
+            "For a keyboard shortcut, bind legion_hz.py toggle in your desktop's shortcut settings."
+        )
+        self.display_status_label.setProperty("role", "hint")
+        self.display_status_label.setWordWrap(True)
+        self.display_layout.addWidget(self.display_status_label)
+
+    def remember_refresh_rate(self, hz: int):
+        """Keep the chosen rate so the next start restores it."""
+        self.controller.model.app_model.refresh_hz.set(hz)
+
+    def init_ui(self):
+        self.notice_label = QLabel("")
+        self.notice_label.setWordWrap(True)
+        self.notice_label.setVisible(False)
+        self.main_layout = QVBoxLayout()
+        self.main_layout.addWidget(self.notice_label)
+        self.main_layout.addWidget(self.graphics_group)
+        self.main_layout.addWidget(self.power_group)
+        self.main_layout.addWidget(self.battery_group)
+        self.main_layout.addWidget(self.display_group)
+        self.main_layout.addStretch()
+        self.setLayout(self.main_layout)
+
+    def show_module_notice(self, loaded: bool):
+        if loaded:
+            self.notice_label.setVisible(False)
+            return
+        self.notice_label.setText(
+            "The legion_laptop kernel module is not loaded, so the fan, power-limit and most battery "
+            "controls are unavailable. After a kernel update rebuild it with: "
+            "sudo dkms autoinstall && sudo modprobe legion_laptop"
+        )
+        self.notice_label.setStyleSheet("color: #c0392b;")
+        self.notice_label.setVisible(True)
 
 class OtherOptionsTab(QWidget):
     def __init__(self, controller: LegionController):
@@ -1393,75 +1917,91 @@ class OtherOptionsTab(QWidget):
         self.controller = controller
         self.init_power_ui()
         self.init_option_checks()
-        self.init_hybrid_ui()
-        self.init_ui()
         self.init_bootlogo_ui()
+        self.init_ui()
         self.controller.view_otheroptions = self
 
     def init_ui(self):
         self.main_layout = QVBoxLayout()
         self.main_layout.addWidget(self.options_group, 0)
+        self.main_layout.addWidget(self.bootlogo_group, 0)
+        # Overclocking and the power limits go last: they are the settings that
+        # can make the laptop unstable, so they should not sit in the way.
         self.main_layout.addWidget(self.power_group, 1)
         self.main_layout.addStretch()
         self.setLayout(self.main_layout)
 
     def init_option_checks(self):
+        # Grouped by what the setting affects instead of one long list of
+        # checkboxes: the list was hard to scan and had no visual hierarchy.
         self.options_group = QGroupBox("Options")
-        self.options_layout = QVBoxLayout()
+        self.options_layout = QGridLayout()
+        self.options_layout.setVerticalSpacing(3)
         self.options_group.setLayout(self.options_layout)
 
+        # Each section keeps its own controls so a section whose controls are
+        # all missing on this laptop can be hidden together with its label.
+        self.sections = []
+
+        def section(text):
+            label = QLabel(text)
+            label.setProperty("role", "section")
+            layout.addWidget(label, next_row[0], 0, 1, 2)
+            next_row[0] += 1
+            self.sections.append((label, []))
+
+        def add(check):
+            layout.addWidget(check, next_row[0], 0, 1, 2)
+            next_row[0] += 1
+            self.sections[-1][1].append(check)
+
+        layout = self.options_layout
+        next_row = [0]
+
         self.fnlock_check = QCheckBox(
-            "Fn Lock (Use special function of F1-F12 keys without pressing Fn; same as Fn + Esc)"
+            "Fn Lock (special F1-F12 functions without pressing Fn; same as Fn + Esc)"
         )
-        self.options_layout.addWidget(self.fnlock_check, 0)
+        self.winkey_check = QCheckBox("Win Key enabled")
+        self.touchpad_check = QCheckBox("Touchpad enabled (same as Fn + F10)")
+        self.camera_power_check = QCheckBox("Camera enabled")
+        section("Keyboard and input")
+        add(self.fnlock_check)
+        add(self.winkey_check)
+        add(self.touchpad_check)
+        add(self.camera_power_check)
 
-        self.winkey_check = QCheckBox("Win Key Enabled")
-        self.options_layout.addWidget(self.winkey_check, 0)
+        self.overdrive_check = QCheckBox("Display Overdrive enabled")
+        section("Display")
+        add(self.overdrive_check)
 
-        self.touchpad_check = QCheckBox("Touchpad Enabled (Lock or unlock touchpad; same as Fn + F10)")
-        self.options_layout.addWidget(self.touchpad_check, 1)
+        self.always_on_usb_check = QCheckBox("USB charging stays on when suspended")
+        section("Charging")
+        add(self.always_on_usb_check)
 
-        self.camera_power_check = QCheckBox("Camera Power Enabled")
-        self.options_layout.addWidget(self.camera_power_check, 0)
-
-        self.batteryconservation_check = QCheckBox(
-            "Battery Conservation (keep battery at about 50 percent and do not charge on AC to extend battery life)"
-        )
-        self.options_layout.addWidget(self.batteryconservation_check, 2)
-
-        self.rapid_charging_check = QCheckBox("Rapid Charging")
-        self.options_layout.addWidget(self.rapid_charging_check, 3)
-
-        self.always_on_usb_check = QCheckBox("Charge Output from USB always on")
-        self.options_layout.addWidget(self.always_on_usb_check, 4)
-
-        self.instant_boot_ac_check = QCheckBox("Instant Boot: power on when the AC adapter is connected")
-        self.options_layout.addWidget(self.instant_boot_ac_check, 4)
-
-        self.instant_boot_usb_pd_check = QCheckBox("Instant Boot: power on when a USB-PD charger is connected")
-        self.options_layout.addWidget(self.instant_boot_usb_pd_check, 4)
-
-        self.overdrive_check = QCheckBox("Display Overdrive Enabled")
-        self.options_layout.addWidget(self.overdrive_check, 5)
+        self.instant_boot_ac_check = QCheckBox("Power on when the AC adapter is connected")
+        self.instant_boot_usb_pd_check = QCheckBox("Power on when a USB-PD charger is connected")
+        section("Instant Boot")
+        add(self.instant_boot_ac_check)
+        add(self.instant_boot_usb_pd_check)
 
         self.ylogo_light_check = QCheckBox("Y-Logo/Lid LED light")
-        self.options_layout.addWidget(self.ylogo_light_check, 5)
-
         self.ioport_light_check = QCheckBox("IO-Port/Rear LEDs light")
-        self.options_layout.addWidget(self.ioport_light_check, 5)
+        section("Lights")
+        add(self.ylogo_light_check)
+        add(self.ioport_light_check)
 
-    def init_hybrid_ui(self):
-        self.hybrid_label = QLabel("Hybrid Mode (sometimes also GSync):")
-        self.hybrid_state_label = QLabel("")
-        self.hybrid_activate_button = QPushButton("Activate")
-        self.hybrid_deactivate_button = QPushButton("Deactivate")
-        self.hybrid_layout = QHBoxLayout()
-        self.hybrid_layout.addWidget(self.hybrid_label)
-        self.hybrid_layout.addWidget(self.hybrid_activate_button)
-        self.hybrid_layout.addWidget(self.hybrid_deactivate_button)
-        self.hybrid_layout.addWidget(self.hybrid_state_label)
+        row = next_row[0]
+        self.options_layout.setRowStretch(row, 1)
 
-        self.options_layout.addLayout(self.hybrid_layout, 6)
+    def update_availability(self, feature_for_widget):
+        """Hide controls this laptop does not expose instead of greyed-out dead rows."""
+        for label, widgets in self.sections:
+            any_available = False
+            for widget in widgets:
+                available = feature_for_widget[widget].exists()
+                widget.setVisible(available)
+                any_available = any_available or available
+            label.setVisible(any_available)
 
     def init_bootlogo_ui(self):
         self.bootlogo_group = QGroupBox("Boot Logo")
@@ -1473,7 +2013,6 @@ class OtherOptionsTab(QWidget):
         self.select_image_btn = QPushButton("Select Image")
         self.select_image_btn.clicked.connect(self.on_select_image)
         self.bootlogo_layout.addWidget(self.select_image_btn)
-        self.main_layout.addWidget(self.bootlogo_group)
         self.update_bootlogo_view()
 
     def update_bootlogo_view(self):
@@ -1504,14 +2043,14 @@ class OtherOptionsTab(QWidget):
 
     def init_power_ui(self):
         # pylint: disable=too-many-statements
-        self.power_group = QGroupBox("Power Options")
+        self.power_group = QGroupBox("Overclocking and power limits (advanced)")
         self.power_all_layout = QVBoxLayout()
         self.power_group.setLayout(self.power_all_layout)
 
         self.power_layout = QGridLayout()
         self.power_all_layout.addLayout(self.power_layout, 0)
 
-        self.power_mode_label = QLabel("Power mode/platform profile:")
+        self.power_mode_label = QLabel("Power mode (all firmware modes, incl. max power/custom):")
         self.power_mode_combo = QComboBox()
         self.power_layout.addWidget(self.power_mode_label, 0, 0)
         self.power_layout.addWidget(self.power_mode_combo, 0, 1)
@@ -1562,18 +2101,38 @@ class OtherOptionsTab(QWidget):
         self.power_layout.addWidget(self.gpu_temperature_limit_spinbox_label, 10, 0)
         self.power_layout.addWidget(self.gpu_temperature_limit_spinbox, 10, 1)
 
+        # Units in the spin boxes and a bounded width keep the values easy to
+        # read instead of full-width boxes whose meaning is only in the label.
+        for spinbox, suffix in (
+            (self.cpu_longterm_power_limit_spinbox, " W"),
+            (self.cpu_shortterm_power_limit_spinbox, " W"),
+            (self.cpu_peak_power_limit_spinbox, " W"),
+            (self.cpu_cross_loading_power_limit_spinbox, " W"),
+            (self.cpu_apu_sppt_power_limit_spinbox, " W"),
+            (self.gpu_ctgp_power_limit_spinbox, " W"),
+            (self.gpu_ppab_power_limit_spinbox, " W"),
+            (self.gpu_temperature_limit_spinbox, " °C"),
+        ):
+            spinbox.setSuffix(suffix)
+            spinbox.setMaximumWidth(130)
+        self.power_layout.setColumnStretch(2, 1)
+
         self.power_load_button = QPushButton("Read from HW")
         self.power_write_button = QPushButton("Apply to HW")
+        self.power_write_button.setProperty("accent", True)
         self.power_load_button.clicked.connect(self.controller.update_power_gui)
         self.power_write_button.clicked.connect(self.controller.power_gui_write_to_hw)
-        self.power_layout.addWidget(self.power_load_button, 11, 0)
-        self.power_layout.addWidget(self.power_write_button, 11, 1)
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        buttons.addWidget(self.power_load_button)
+        buttons.addWidget(self.power_write_button)
+        self.power_all_layout.addLayout(buttons)
 
         self.power_note_label = QLabel(
-            "It is recommended to customize the power settings only in custom mode. Although "
-            "it is possible to change them in any mode."
+            "Advanced: raising these can make the laptop unstable or hotter, and the firmware resets them "
+            "when the power mode changes. Only change them if you know the values you want."
         )
-        self.power_note_label.setStyleSheet("color: red;")
+        self.power_note_label.setProperty("role", "hint")
         self.power_note_label.setWordWrap(True)
         self.power_all_layout.addWidget(self.power_note_label)
 
@@ -1586,55 +2145,75 @@ class AutomationTab(QWidget):
         self.controller.view_automation = self
 
     def init_ui(self):
-        self.options_group = QGroupBox("Systemd Services")
-        self.options_layout = QVBoxLayout()
-        self.options_group.setLayout(self.options_layout)
+        self.options_group = QGroupBox("Services")
+        self.services_layout = QVBoxLayout()
+        self.options_group.setLayout(self.services_layout)
 
-        self.power_profiles_deamon_service_check = QCheckBox("Power Profiles Daemon Enabled")
-        self.options_layout.addWidget(self.power_profiles_deamon_service_check, 0)
+        self.power_profiles_deamon_service_check = QCheckBox("Power Profiles Daemon enabled")
+        self.services_layout.addWidget(self.power_profiles_deamon_service_check)
 
-        self.lenovo_legion_laptop_support_service_check = QCheckBox("Lenovo Legion Laptop Support Daemon Enabled")
-        self.options_layout.addWidget(self.lenovo_legion_laptop_support_service_check, 1)
+        self.lenovo_legion_laptop_support_service_check = QCheckBox("Lenovo Legion Laptop Support Daemon enabled")
+        self.services_layout.addWidget(self.lenovo_legion_laptop_support_service_check)
 
-        self.legion_gui_autostart_check = QCheckBox("Autostart Legion GUI on Session Startup")
-        self.options_layout.addWidget(self.legion_gui_autostart_check, 1)
+        self.tray_group = QGroupBox("Application and tray")
+        self.tray_layout = QVBoxLayout()
+        self.tray_group.setLayout(self.tray_layout)
 
-        self.close_to_tray_check = QCheckBox("Close Legion GUI to Tray")
-        self.options_layout.addWidget(self.close_to_tray_check, 2)
+        self.legion_gui_autostart_check = QCheckBox("Start the GUI automatically on session login")
+        self.tray_layout.addWidget(self.legion_gui_autostart_check)
 
-        self.open_closed_to_tray_check = QCheckBox("Open Legion GUI Closed to Tray")
-        self.options_layout.addWidget(self.open_closed_to_tray_check, 3)
+        self.close_to_tray_check = QCheckBox("Closing the window keeps the GUI in the tray")
+        self.tray_layout.addWidget(self.close_to_tray_check)
 
-        self.icon_color_mode_label = QLabel("Icon Color Mode (requires reopening the app)")
-        self.options_layout.addWidget(self.icon_color_mode_label, 3)
+        self.open_closed_to_tray_check = QCheckBox("Start minimized to the tray")
+        self.tray_layout.addWidget(self.open_closed_to_tray_check)
+
+        self.dark_mode_check = QCheckBox("Dark mode")
+        self.dark_mode_check.setToolTip("Switch the window to a dark theme straight away; stored with the other settings.")
+        self.tray_layout.addWidget(self.dark_mode_check)
+
+        self.icon_color_mode_label = QLabel("Tray icon color (takes effect on the next start)")
+        self.tray_layout.addWidget(self.icon_color_mode_label)
         self.icon_color_mode_combobox = QComboBox()
-        self.options_layout.addWidget(self.icon_color_mode_combobox, 3)
+        self.tray_layout.addWidget(self.icon_color_mode_combobox)
 
-        self.enable_gui_monitoring_check = QCheckBox("Enable Monitoring while GUI is Running")
-        self.options_layout.addWidget(self.enable_gui_monitoring_check, 3)
+        self.monitoring_group = QGroupBox("Monitoring")
+        self.monitoring_layout = QVBoxLayout()
+        self.monitoring_group.setLayout(self.monitoring_layout)
+
+        self.enable_gui_monitoring_check = QCheckBox("Monitor temperatures and fans while the GUI runs")
+        self.monitoring_layout.addWidget(self.enable_gui_monitoring_check)
 
         self.auto_refresh_fancurve_check = QCheckBox(
-            "Refresh Fan Curve when the Power Mode Changes (after legiond applies it)"
+            "Re-read the fan curve when the power mode changes (after legiond applies it)"
         )
-        self.options_layout.addWidget(self.auto_refresh_fancurve_check, 3)
+        self.monitoring_layout.addWidget(self.auto_refresh_fancurve_check)
 
         self.note_label = QLabel(
-            'These are Experimental Features.\n To apply and save the Settings Press "Save" or "Save and Quit"'
+            'These are experimental. Press "Save" or "Save and Quit" to store the settings.'
         )
-        self.options_layout.addWidget(self.note_label, 4)
+        self.note_label.setProperty("role", "hint")
+        self.note_label.setWordWrap(True)
 
         self.note_openrc_label = QLabel(
-            "OpenRC service are available but need to be enable manually!\n"
-            "They are install automatically on gentoo base distro!\n"
-            "To get the files go to extra/service in the repo.\n"
+            "OpenRC services are available but must be enabled manually; they are installed "
+            "automatically on Gentoo-based distributions. The files are in extra/service."
         )
-        self.options_layout.addWidget(self.note_openrc_label, 4)
+        self.note_openrc_label.setProperty("role", "hint")
+        self.note_openrc_label.setWordWrap(True)
 
         self.note_label2 = QLabel("")
 
+        top_row = QHBoxLayout()
+        top_row.addWidget(self.options_group, 1)
+        top_row.addWidget(self.tray_group, 1)
         self.main_layout = QVBoxLayout()
-        self.main_layout.addWidget(self.options_group, 0)
-        self.main_layout.addWidget(self.note_label2, 4)
+        self.main_layout.addLayout(top_row)
+        self.main_layout.addWidget(self.monitoring_group, 0)
+        self.main_layout.addWidget(self.note_label, 0)
+        self.main_layout.addWidget(self.note_openrc_label, 0)
+        self.main_layout.addWidget(self.note_label2, 0)
+        self.main_layout.addStretch()
         self.setLayout(self.main_layout)
 
 
@@ -1663,13 +2242,32 @@ class AboutTab(QWidget):
 
     def init_ui(self):
         # pylint: disable=line-too-long
+        logo = QLabel()
+        pixmap = QtGui.QPixmap(get_resource_path("legion_logo.png"))
+        if not pixmap.isNull():
+            logo.setPixmap(pixmap.scaledToHeight(96, Qt.TransformationMode.SmoothTransformation))
+        logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        title = QLabel("Lenovo Legion Linux")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title.setStyleSheet("font-size: 16pt; font-weight: 600;")
+
         about_label = QLabel(
-            'Help by giving a star to the github repo <a href="https://github.com/johnfanv2/LenovoLegionLinux" >https://github.com/johnfanv2/LenovoLegionLinux</a>'
+            "Unofficial, reverse-engineered fan, power-mode and sensor control.<br><br>"
+            "Please give a star to the repository to show that it is useful: "
+            '<a href="https://github.com/johnfanv2/LenovoLegionLinux">github.com/johnfanv2/LenovoLegionLinux</a>'
         )
+        about_label.setTextFormat(Qt.TextFormat.RichText)
         about_label.setOpenExternalLinks(True)
         about_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        about_label.setWordWrap(True)
+
         layout = QVBoxLayout()
+        layout.addStretch()
+        layout.addWidget(logo)
+        layout.addWidget(title)
         layout.addWidget(about_label)
+        layout.addStretch()
         self.setLayout(layout)
 
 
@@ -1681,10 +2279,11 @@ class Tabs(QTabWidget):
         self.controller = controller
         self.controller.tabs = self
 
-        # setup tabs
+        # setup tabs: overview first, everything that can bite in Advanced
         self.tabs = (
+            ("Overview", OverviewTab(controller)),
             ("Fan Curve", FanCurveTab(controller)),
-            ("Other Options", OtherOptionsTab(controller)),
+            ("Advanced", OtherOptionsTab(controller)),
             ("Automation", AutomationTab(controller)),
             ("Log", LogTab(controller)),
             ("About", AboutTab(controller)),
@@ -1695,6 +2294,14 @@ class Tabs(QTabWidget):
             area.setWidget(tab)
             area.setWidgetResizable(True)
             self.addTab(area, tab_name)
+
+        self.currentChanged.connect(self.on_tab_changed)
+
+    def on_tab_changed(self, index: int):
+        # Re-read battery/refresh rate when the overview is opened, since they
+        # change behind the GUI's back (charge level, KDE display settings).
+        if index == 0 and self.controller.view_overview is not None:
+            self.controller.update_overview()
 
 
 class QClickLabel(QLabel):
@@ -1717,8 +2324,9 @@ class MainWindow(QMainWindow):
         self.controller = controller
         self.controller.main_window = self
 
-        # Set a minium width to the window
-        self.setMinimumSize(1250, 725)
+        # Set a minimum size to the window (the fan curve table needs ~1000 px)
+        self.setMinimumSize(1000, 640)
+        apply_theme(QApplication.instance(), self.controller.model.app_model.dark_mode.get())
 
         # window layout
         self.setWindowTitle("LenovoLegionLinux")
@@ -1728,7 +2336,7 @@ class MainWindow(QMainWindow):
         # header message
         self.header_msg = QClickLabel()
         # self.header_msg.clicked.connect(open_star_link)
-        self.set_random_header_msg()
+        self.set_header_msg(self.header_link_text())
 
         # tabs
         self.tabs = Tabs(controller)
@@ -1736,11 +2344,19 @@ class MainWindow(QMainWindow):
         # bottom buttons
         self.quit_button = QPushButton("Quit")
         self.quit_button.clicked.connect(controller.app_close)
-        self.ok_button = QPushButton("Save")
+        # Hardware settings apply when they are clicked; this only stores the
+        # app's own preferences, so the label says exactly that.
+        self.ok_button = QPushButton("Save preferences")
+        self.ok_button.setProperty("accent", True)
+        self.ok_button.setToolTip("Store the automation and tray preferences. Hardware settings apply immediately.")
         self.ok_button.clicked.connect(controller.save_settings)
-        self.ok_quit_button = QPushButton("Save and Quit")
+        self.ok_quit_button = QPushButton("Save preferences and quit")
         self.ok_quit_button.clicked.connect(controller.app_close_and_save)
+        self.status_label = QLabel("")
+        self.status_label.setProperty("role", "hint")
         self.button_layout = QHBoxLayout()
+        self.button_layout.setContentsMargins(0, 6, 0, 0)
+        self.button_layout.addWidget(self.status_label, 1)
         # Push to the right with strecht
         self.button_layout.addStretch()
         self.button_layout.addWidget(self.quit_button)
@@ -1768,21 +2384,26 @@ class MainWindow(QMainWindow):
         # timer to automatically close window during testing in CI
         self.close_timer = QTimer()
 
+    def set_status(self, text: str, error: bool = False):
+        self.status_label.setText(text)
+        self.status_label.setStyleSheet("color: #c0392b;" if error else "")
+
     def set_header_msg(self, text: str):
         self.header_msg.setText(text)
         self.header_msg.setOpenExternalLinks(True)
         self.header_msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-    def set_random_header_msg(self):
-        # pylint: disable=line-too-long
-        msgs = [
-            'Show your appreciation for this tool by giving a star on github <a href="https://github.com/johnfanv2/LenovoLegionLinux" >https://github.com/johnfanv2/LenovoLegionLinux</a>',
-            'Help by giving a star to the github repository <a href="https://github.com/johnfanv2/LenovoLegionLinux" >https://github.com/johnfanv2/LenovoLegionLinux</a>',
-            'Please give a star on github to support. My goal is to merge the driver into the main Linux kernel,<br> so no recompilation is required after a Linux update <a href="https://github.com/johnfanv2/LenovoLegionLinux" >https://github.com/johnfanv2/LenovoLegionLinux</a>',
-            'Please give star on github the repository if this is useful or might be useful in the future <a href="https://github.com/johnfanv2/LenovoLegionLinux" >https://github.com/johnfanv2/LenovoLegionLinux</a>',
-            'Please give a star on github to show that this it useful to me and the Linux community,<br> so hopefully the driver can be merged to the Linux kernel <a href="https://github.com/johnfanv2/LenovoLegionLinux" >https://github.com/johnfanv2/LenovoLegionLinux</a>',
-        ]
-        self.set_header_msg(random.choice(msgs))
+    @staticmethod
+    def header_link_text():
+        # One short, fixed line instead of a rotating full-width banner: the
+        # random "give a star" message was the first thing the window showed
+        # and read like an advert.
+        return (
+            '<span style="color: #8a8a8a; font-size: 8.5pt;">Lenovo Legion on Linux</span>'
+            '<span style="color: #8a8a8a; font-size: 8.5pt;"> &nbsp;·&nbsp; </span>'
+            '<a href="https://github.com/johnfanv2/LenovoLegionLinux" style="font-size: 8.5pt;">'
+            "Star the repository on GitHub</a>"
+        )
 
     def on_start(self):
         if self.show_root_dialog:
@@ -1801,7 +2422,8 @@ class MainWindow(QMainWindow):
             self.hide_to_tray()
         else:
             log.info("Accept close event and close.")
-            self.controller.app_close()
+            # Closing the window is the normal way out, so it must save too.
+            self.controller.app_close_and_save()
             event.accept()
 
     def close_after(self, milliseconds: int):
@@ -1977,6 +2599,7 @@ def main():
 
     # Load savable settings from file if exists
     controller.model.load_settings()
+    controller.enable_settings_autosave()
 
     # Overwrite settings from commandline args
     apply_commandline_settings(controller.model.app_model, sys.argv)
@@ -2005,6 +2628,7 @@ def main():
     # Main Windows
     main_window = MainWindow(controller, icon)
     controller.init(read_from_hw=expect_hwmon)
+    controller.apply_preferred_refresh_rate()
 
     # Monitoring callback is registered in init(), which runs after
     # load_settings(), so start the worker now if the setting is enabled
