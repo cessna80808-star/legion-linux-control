@@ -1677,6 +1677,7 @@ class ApplicationModel:
     icon_color_mode: EnumSettingFeature
     dark_mode: BoolSettingFeature
     refresh_hz: IntSettingFeature
+    fan_curve_writes: BoolSettingFeature
 
     def __init__(self):
         self.automatic_close = BoolSettingFeature("automatic_close")
@@ -1703,6 +1704,11 @@ class ApplicationModel:
 
         # Display refresh rate to restore at start; 0 leaves the desktop alone.
         self.refresh_hz = IntSettingFeature("refresh_hz", 0)
+
+        # Cleared once the firmware refuses a curve write: such a BIOS has no
+        # write path at all, so later starts leave the editor out of the way.
+        self.fan_curve_writes = BoolSettingFeature("fan_curve_writes")
+        self.fan_curve_writes.set(True)
 
         icon_color_modes = [
             NamedValue("always-color", "Always use colorful color scheme"),
@@ -2211,6 +2217,7 @@ class LegionModelFacade:
         self.settings_manager.add_feature(self.app_model.dark_mode)
         self.settings_manager.add_feature(self.app_model.automatic_close)
         self.settings_manager.add_feature(self.app_model.refresh_hz)
+        self.settings_manager.add_feature(self.app_model.fan_curve_writes)
 
     def _replace_efi_file(self, original_file, new_file):
         subprocess.run(["chattr", "-i", original_file], check=True)

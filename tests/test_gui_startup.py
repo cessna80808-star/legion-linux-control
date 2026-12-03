@@ -1,6 +1,7 @@
 """Run with QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests -p test_gui_startup.py."""
 
 import logging
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -29,6 +30,18 @@ class GuiStartupTest(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
         logging.disable(logging.CRITICAL)
+        # Keep the user's own settings and profiles out of the tests, and give
+        # every run a clean "this BIOS cannot write curves" state.
+        cls._config_dir = tempfile.mkdtemp(prefix="legion-test-config-")
+        cls._previous_config_dir = os.environ.get("LEGION_LINUX_CONFIG_DIR")
+        os.environ["LEGION_LINUX_CONFIG_DIR"] = cls._config_dir
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._previous_config_dir is None:
+            os.environ.pop("LEGION_LINUX_CONFIG_DIR", None)
+        else:
+            os.environ["LEGION_LINUX_CONFIG_DIR"] = cls._previous_config_dir
 
     def check_startup(self, hwmon_path, read_from_hw, supported):
         with patch.object(FanCurveIO, "_find_hwmon_dir", return_value=hwmon_path), patch.object(

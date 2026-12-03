@@ -1213,6 +1213,8 @@ class LegionController:
             point_count=point_count,
             level_tables=level_tables,
         )
+        if not self.model.app_model.fan_curve_writes.get():
+            self.view_fancurve.set_write_supported(False)
         self.view_fancurve.load_button.setEnabled(exists)
 
     def on_dark_mode_toggled(self, enabled: bool):
@@ -1321,6 +1323,8 @@ class LegionController:
             self.model.write_fancurve_to_hw()
         except (OSError, RuntimeError, ValueError) as ex:
             if fancurve_write_unsupported(ex):
+                # Remember it: the next start should not offer a dead editor.
+                self.model.app_model.fan_curve_writes.set(False)
                 self.view_fancurve.set_write_supported(False)
                 if self.main_window is not None:
                     self.main_window.set_status(BIOS_FANCURVE_HINT)
@@ -1431,6 +1435,7 @@ class LegionController:
             app_model.auto_refresh_fancurve,
             app_model.icon_color_mode,
             app_model.refresh_hz,
+            app_model.fan_curve_writes,
         ):
             feature.add_callback(self.on_setting_changed)
 
@@ -1689,13 +1694,47 @@ class FanCurveTab(QWidget):
         self.entry_edits.append(FanCurveEntryView(point_id, layout))
 
     def set_write_supported(self, supported: bool):
-        """Grey out applying curves once the firmware has refused one."""
+        """Leave monitoring in place when the firmware cannot accept a curve."""
         self.writes_supported = supported
-        if not supported:
-            self.write_button.setDisabled(True)
-            self.write_button.setToolTip(BIOS_FANCURVE_HINT)
-            self.bios_note.setText(BIOS_FANCURVE_HINT + " Curves can still be read and saved as profiles.")
-            self.bios_note.setVisible(True)
+        if supported:
+            return
+        self.write_button.setDisabled(True)
+        self.write_button.setToolTip(BIOS_FANCURVE_HINT)
+        # An editor that can never be applied is worse than no editor: hide it
+        # and keep the live fan/temperature readout and what does work.
+        for widget in (self.fancurve_group, self.plot_group, self.button2_group):
+            widget.setVisible(False)
+        self.note_label2.setText(
+            BIOS_FANCURVE_HINT + " Change cooling with the power modes (Eco / Balanced / Power "
+            "on the Overview tab, or Fn+Q); the fans above follow them."
+        )
+        self.note_label2.setStyleSheet("")
+
+    def update_fan_status(self):
+        """Show live fan speeds and temperatures, so the fans are visible working."""
+        io = getattr(getattr(self.controller, "model", None), "fancurve_io", None)
+        hwmon = getattr(io, "hwmon_path", None)
+        if not isinstance(hwmon, str) or not hwmon:
+            self.fan_status_label.setText("Fan speeds are not available on this laptop.")
+            return
+
+        def read(name):
+            try:
+                with open(os.path.join(hwmon, name), "r", encoding="utf-8") as handle:
+                    return int(handle.read().strip())
+            except (OSError, ValueError):
+                return None
+
+        readings = []
+        for name, label in (("fan1_input", "Fan 1"), ("fan2_input", "Fan 2")):
+            rpm = read(name)
+            if rpm is not None:
+                readings.append(f"{label} {rpm} rpm")
+        for name, label in (("temp1_input", "CPU"), ("temp2_input", "GPU")):
+            milli = read(name)
+            if milli:
+                readings.append(f"{label} {milli // 1000} °C")
+        self.fan_status_label.setText("   ·   ".join(readings) if readings else "Fan speeds unavailable.")
 
     def set_presets(self, presets):
         self.preset_combobox.clear()
@@ -1771,11 +1810,6 @@ class FanCurveTab(QWidget):
         self.note_label.setWordWrap(True)
         self.load_button.clicked.connect(self.controller.on_read_fan_curve_from_hw)
         self.write_button.clicked.connect(self.controller.on_write_fan_curve_to_hw)
-        # Shown only if the firmware refuses a write (see set_write_supported).
-        self.bios_note = QLabel(BIOS_FANCURVE_HINT)
-        self.bios_note.setProperty("role", "hint")
-        self.bios_note.setWordWrap(True)
-        self.bios_note.setVisible(False)
         action_bar = QHBoxLayout()
         action_bar.addWidget(self.load_button)
         action_bar.addWidget(self.write_button)
@@ -1783,7 +1817,6 @@ class FanCurveTab(QWidget):
         action_bar.addWidget(self.note_label, 2)
         table_layout = QVBoxLayout()
         table_layout.addLayout(action_bar)
-        table_layout.addWidget(self.bios_note)
         table_layout.addLayout(self.layout)
         self.fancurve_group.setLayout(table_layout)
 
@@ -1837,7 +1870,12 @@ class FanCurveTab(QWidget):
         in_action_row.addWidget(self.controller_group, 1)
         in_action_row.addWidget(self.button2_group, 0)
 
+        self.fan_status_label = QLabel("Fans: reading…")
+        self.fan_status_label.setProperty("role", "hint")
+        self.fan_status_label.setWordWrap(True)
+
         self.main_layout = QVBoxLayout()
+        self.main_layout.addWidget(self.fan_status_label, 0)
         self.main_layout.addWidget(self.plot_group, 0)
         self.main_layout.addWidget(self.fancurve_group, 0)
         self.main_layout.addLayout(in_action_row)
@@ -1853,6 +1891,13 @@ class FanCurveTab(QWidget):
         self.main_layout.addWidget(self.note_label2, 0)
 
         self.setLayout(self.main_layout)
+
+        # Keep the readout live: the fans are the only cooling feedback this
+        # BIOS offers, and it makes them follow power-mode changes visibly.
+        self.status_timer = QtCore.QTimer(self)
+        self.status_timer.timeout.connect(self.update_fan_status)
+        self.status_timer.start(1500)
+        self.update_fan_status()
 
 
 class PowerModeButtonsController:
